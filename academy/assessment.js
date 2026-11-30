@@ -25,9 +25,96 @@
   }
   var state = load();
   if (!state.pin) state.pin = DEFAULT_SUPERVISOR_PIN;
-  function save() {
+
+  /* وضع التخزين: محلي (هذا الجهاز) أو سحابي مشترك عند النشر كرابط على claude.ai */
+  var cloud = null;            // { db, uid, canEdit }
+  var cloudNote = '';
+  var writeTimers = {}, writeChains = {}, indexWritten = false;
+  var CUR_KEY = 'sabraTek.assessment.current';
+  function hashId(s) {
+    var h = 0x811c9dc5;
+    for (var i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0; }
+    return 't' + h.toString(16) + s.length.toString(36);
+  }
+  function techBody(t) {
+    var o = {};
+    Object.keys(t).forEach(function (k) { if (k.charAt(0) !== '_') o[k] = t[k]; });
+    return o;
+  }
+  function cloudWrite(t) {
+    var path = 'results/' + t._uid + '/techs/' + t._doc;
+    var body = techBody(t), json = JSON.stringify(body);
+    if (json === t._last) return;
+    clearTimeout(writeTimers[path]);
+    writeTimers[path] = setTimeout(function () {
+      var latest = JSON.stringify(techBody(t));
+      if (latest === t._last) return;
+      writeChains[path] = (writeChains[path] || Promise.resolve()).then(function () {
+        var p = Promise.resolve();
+        if (t._uid === cloud.uid && !indexWritten) {
+          p = cloud.db.doc('results/' + cloud.uid).set({ updated: Date.now() }).then(function () { indexWritten = true; });
+        }
+        return p.then(function () { return cloud.db.doc(path).set(JSON.parse(latest)); })
+          .then(function () { t._last = latest; });
+      }).catch(function (e) {
+        if (e && e.code === 'invalid_argument') {
+          cloudNote = 'لا تملك صلاحية الحفظ المشترك على هذا الرابط — النتائج محفوظة على هذا الجهاز فقط. اطلب من المشرف مشاركة الرابط معك بصلاحية «Contributor».';
+          var techs = state.techs; cloud = null; state = load(); state.techs = Object.assign(state.techs, techs);
+          saveLocal(); render();
+        } else {
+          showToast('تعذّر الحفظ في السحابة مؤقتاً — ستُعاد المحاولة عند الإجابة التالية.');
+        }
+      });
+    }, 500);
+  }
+  function saveLocal() {
     try { localStorage.setItem(STORE_KEY, JSON.stringify(state)); }
-    catch (e) { alert('تعذر حفظ البيانات على هذا الجهاز. تأكد من عدم استخدام التصفح الخاص.'); }
+    catch (e) { /* storage unavailable */ }
+  }
+  function save() {
+    if (!cloud) { saveLocal(); return; }
+    try { localStorage.setItem(CUR_KEY, state.current || ''); } catch (e) { /* ignore */ }
+    Object.keys(state.techs).forEach(function (k) { cloudWrite(state.techs[k]); });
+  }
+  function showToast(msg) {
+    modal('<h3>تنبيه</h3><p>' + esc(msg) + '</p><button class="btn btn-primary" data-x>حسناً</button>', function (m, close) {
+      m.querySelector('[data-x]').onclick = close;
+    });
+  }
+  function withTimeout(p, ms) {
+    return Promise.race([p, new Promise(function (_, rej) { setTimeout(function () { rej({ code: 'timeout' }); }, ms); })]);
+  }
+  function ingest(uid, snap) {
+    snap.docs.forEach(function (d) {
+      var key = uid + '|' + d.id, ex = state.techs[key];
+      if (ex && ex._last !== undefined && JSON.stringify(techBody(ex)) !== ex._last) return; // local unsaved changes win
+      var body = JSON.parse(JSON.stringify(d.data()));
+      body._uid = uid; body._doc = d.id; body._last = JSON.stringify(techBody(body));
+      state.techs[key] = body;
+    });
+  }
+  function boot() {
+    if (!window.claude || typeof window.claude.use !== 'function') { render(); return; }
+    app.innerHTML = '<div class="card" style="text-align:center"><div class="spinner"></div><p class="muted">جارٍ تحميل السجلات...</p></div>';
+    Promise.all([window.claude.use('db'), window.claude.use('user')]).then(function (r) {
+      var db = r[0], user = r[1];
+      if (!db || !user) throw { code: 'unavailable' };
+      return Promise.all([user.id(), user.canEdit()]).then(function (v) {
+        if (!v[0]) throw { code: 'unavailable' };
+        var c = { db: db, uid: v[0], canEdit: !!v[1] };
+        return withTimeout(db.collection('results/' + c.uid + '/techs').get(), 10000).then(function (snap) {
+          cloud = c; state = { techs: {}, current: null, pin: state.pin };
+          ingest(c.uid, snap);
+          indexWritten = snap.size > 0;
+          var cur = null; try { cur = localStorage.getItem(CUR_KEY); } catch (e) { /* ignore */ }
+          if (cur && state.techs[cur]) state.current = cur;
+        });
+      });
+    }).catch(function (e) {
+      cloud = null;
+      cloudNote = e && e.code === 'timeout' ? 'تعذّر الوصول لقاعدة البيانات المشتركة الآن — النتائج تُحفظ على هذا الجهاز مؤقتاً.'
+        : 'الحفظ المشترك غير متاح (سجّل الدخول إلى claude.ai) — النتائج تُحفظ على هذا الجهاز فقط.';
+    }).then(render);
   }
 
   /* ---------- أدوات ---------- */
@@ -47,7 +134,10 @@
     var d = new Date(ts);
     return ar(String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'));
   }
-  function techId(name) { return name.trim().replace(/\s+/g, ' ').toLowerCase(); }
+  function techId(name) {
+    var n = name.trim().replace(/\s+/g, ' ').toLowerCase();
+    return cloud ? cloud.uid + '|' + hashId(n) : n;
+  }
   function curTech() { return state.current ? state.techs[state.current] : null; }
   function lvState(t, code) {
     if (!t.levels[code]) t.levels[code] = { status: 'new', attempts: [], retakeAllowed: false };
@@ -106,7 +196,21 @@
     state.current = null; save(); render();
   };
   document.getElementById('btn-home').onclick = function () { render(); };
-  document.getElementById('btn-supervisor').onclick = function () { askPin(renderSupervisor); };
+  document.getElementById('btn-supervisor').onclick = function () {
+    if (cloud) {
+      if (!cloud.canEdit) { showToast('لوحة المشرف متاحة لمالك الرابط والمحررين فقط.'); return; }
+      return loadAllThen(renderSupervisor);
+    }
+    askPin(renderSupervisor);
+  };
+  function loadAllThen(cb) {
+    app.innerHTML = '<div class="card" style="text-align:center"><div class="spinner"></div><p class="muted">جارٍ تحميل سجلات جميع الفنيين...</p></div>';
+    withTimeout(cloud.db.collection('results').get(), 10000).then(function (snap) {
+      return Promise.all(snap.docs.map(function (d) {
+        return cloud.db.collection('results/' + d.id + '/techs').get().then(function (ts) { ingest(d.id, ts); });
+      }));
+    }).then(cb, function () { showToast('تعذّر تحميل السجلات المشتركة الآن. حاول بعد قليل.'); cb(); });
+  }
 
   function render() {
     setTop();
@@ -120,6 +224,7 @@
   /* ---------- شاشة الدخول ---------- */
   function renderLogin() {
     app.innerHTML =
+      (cloudNote ? '<div class="banner">' + esc(cloudNote) + '</div>' : '') +
       '<div class="card login">' +
       '<div class="hero"><div class="icon">🧑‍🔧</div><h1>اختبار الاعتماد الفني</h1>' +
       '<p class="muted">دليل الاعتماد الفني الموحد — بنك اختبارات فنيي الميكانيكا والكنترول لغرف التبريد والتجميد</p></div>' +
@@ -142,7 +247,10 @@
         return;
       }
       var id = techId(name);
-      if (!state.techs[id]) state.techs[id] = { name: name, emp: emp, created: Date.now(), levels: {} };
+      if (!state.techs[id]) {
+        state.techs[id] = { name: name, emp: emp, created: Date.now(), levels: {} };
+        if (cloud) { state.techs[id]._uid = cloud.uid; state.techs[id]._doc = id.split('|')[1]; state.techs[id]._last = ''; }
+      }
       else if (emp) state.techs[id].emp = emp;
       state.current = id; save(); render();
     };
@@ -180,6 +288,7 @@
     var passed = ORDER.filter(function (c) { return lvState(t, c).status === 'passed'; });
     var topTitle = passed.length ? LEVELS[passed[passed.length - 1]].title : 'لم يُعتمد بعد';
     app.innerHTML =
+      (cloudNote ? '<div class="banner">' + esc(cloudNote) + '</div>' : '') +
       '<div class="dash-head"><div><h1>مرحباً، ' + esc(t.name) + '</h1>' +
       '<div class="muted">' + (t.emp ? 'الرقم: ' + esc(t.emp) + ' · ' : '') + 'آخر اعتماد: <b>' + esc(topTitle) + '</b> · المستويات المجتازة: ' + ar(passed.length) + ' من ٨</div></div></div>' +
       '<div class="track"><div class="track-title"><span class="dot"></span><h2>مسار الميكانيكا</h2></div><div class="levels">' +
@@ -431,11 +540,70 @@
       '<div class="p-note">معايير القرار: ٩٠–١٠٠ معتمد بامتياز / درجة النجاح فأعلى: معتمد / أقل من درجة النجاح بعشر درجات: معتمد مع توصية تدريبية إلزامية / دون ذلك: غير معتمد ويعاد الاختبار بنموذج مختلف بعد إعادة التدريب. ' +
       'الاختبار النظري شرط لدخول التقييم العملي (وزن لا يقل عن ٤٠٪ من القرار النهائي)، ولا يُمنح الاعتماد النهائي إلا باجتياز الاختبارين معاً وتوقيع المشرف الفني. جميع الضغوط بوحدة PSI.</div>' +
       '<div class="p-sign"><div>توقيع الفني</div><div>توقيع المشرف الفني</div><div>اعتماد الإدارة — م. محمد شعبان</div></div>';
-    var oldTitle = document.title;
-    document.title = 'SabraTek_' + code + '_' + t.name.replace(/\s+/g, '_') + '_' + new Date(att.date).toISOString().slice(0, 10);
-    var restore = function () { document.title = oldTitle; window.removeEventListener('afterprint', restore); };
-    window.addEventListener('afterprint', restore);
-    setTimeout(function () { window.print(); }, 60);
+    var fname = 'SabraTek_' + code + '_' + t.name.replace(/\s+/g, '_') + '_' + new Date(att.date).toISOString().slice(0, 10);
+    var dlP = window.claude && typeof window.claude.use === 'function' ? window.claude.use('downloads') : Promise.resolve(null);
+    dlP.then(function (dl) {
+      if (!dl || !window.SabraPDF || !window.SabraPDF.available()) {
+        var oldTitle = document.title;
+        document.title = fname;
+        var restore = function () { document.title = oldTitle; window.removeEventListener('afterprint', restore); };
+        window.addEventListener('afterprint', restore);
+        setTimeout(function () { window.print(); }, 60);
+        return;
+      }
+      var closeWait = modal('<div style="text-align:center"><div class="spinner"></div><p>جارٍ إنشاء ملف PDF...</p></div>');
+      window.SabraPDF.build(pdfModel(t, L, att, ai, dur, dcs)).then(function (blob) {
+        closeWait();
+        return dl.save({ filename: fname + '.pdf', data: blob });
+      }).then(function () { /* saved */ }, function (e) {
+        closeWait();
+        if (e && e.code === 'declined') return;
+        showToast('تعذّر حفظ ملف PDF' + (e && e.code === 'host_unavailable' ? ' في هذا التطبيق. افتح الرابط من متصفح أو كمبيوتر.' : '. حاول مرة أخرى.'));
+      });
+    });
+  }
+
+  function pdfModel(t, L, att, ai, dur, dcs) {
+    var key = SEALED.keys[L.code], sections = [], cur = null;
+    L.questions.forEach(function (q) {
+      if (!cur || cur.name !== q.s) { cur = { name: q.s, items: [] }; sections.push(cur); }
+      if (q.open) {
+        var sc = att.openScores && att.openScores[q.n] != null ? fmtNum(att.openScores[q.n]) + ' / ١٠' : 'بانتظار التقييم';
+        cur.items.push({ q: ar(q.n) + '. ' + q.q + '  [' + sc + ']', open: true, answer: att.open[q.n] || '' });
+        return;
+      }
+      var ans = att.answers[q.n], ok = +key[q.n - 1];
+      cur.items.push({
+        q: ar(q.n) + '. ' + q.q + (ans === ok ? '  ✔' : '  ✘'),
+        opts: q.o.map(function (o, i) {
+          return { t: LETTERS[i] + ') ' + o, cls: i === ok ? 'correct' : (i === ans ? 'wrong' : ''),
+            tag: i === ok ? (ans === ok ? 'إجابة الفني (صحيحة)' : 'الإجابة الصحيحة') : (i === ans ? 'إجابة الفني (خاطئة)' : '') };
+        })
+      });
+    });
+    var good = att.decision === 'excellent' || att.decision === 'pass';
+    var dColor = att.decision === 'pending' ? ['#fff6e0', '#a86b00'] : good ? ['#e5f6ec', '#0f6b39'] : att.decision === 'conditional' ? ['#fff1e3', '#a24f00'] : ['#fdecea', '#b3261e'];
+    return {
+      subtitle: L.header,
+      runHead: 'صبرة تك — ' + t.name + ' — ' + L.name + ' (' + L.short + ')',
+      info: [
+        ['اسم الفني', t.name, 'الرقم', t.emp || '—'],
+        ['المستوى', L.name + ' (' + L.short + ')', 'التخصص', L.spec],
+        ['تاريخ الاختبار', today(att.date) + ' — ' + nowTime(att.date), 'المحاولة / المدة', ar(ai + 1) + (dur ? ' / ' + ar(dur) + ' دقيقة' : '')]
+      ],
+      boxes: [
+        ['الدرجة', att.score == null ? fmtNum(att.mcqPts) + ' / ٨٠' : fmtNum(att.score) + ' / ١٠٠'],
+        ['درجة النجاح', ar(L.pass) + '٪'],
+        ['صحيحة / خاطئة', ar(att.correct) + ' / ' + ar(att.wrong)],
+        ['قرار الاعتماد', dcs.label, dColor[0], dColor[1]]
+      ],
+      decisionSub: good ? 'المسمى: ' + L.title : '',
+      legend: 'الأخضر: الإجابة الصحيحة · البرتقالي: إجابة الفني الخاطئة',
+      sections: sections,
+      note: 'معايير القرار: ٩٠–١٠٠ معتمد بامتياز / درجة النجاح فأعلى: معتمد / أقل من درجة النجاح بعشر درجات: معتمد مع توصية تدريبية إلزامية / دون ذلك: غير معتمد ويعاد الاختبار بنموذج مختلف بعد إعادة التدريب. الاختبار النظري شرط لدخول التقييم العملي (وزن لا يقل عن ٤٠٪ من القرار النهائي)، ولا يُمنح الاعتماد النهائي إلا باجتياز الاختبارين معاً وتوقيع المشرف الفني. جميع الضغوط بوحدة PSI.',
+      signs: ['توقيع الفني', 'توقيع المشرف الفني', 'اعتماد الإدارة — م. محمد شعبان'],
+      footer: 'أكاديمية صبرة تك — الرياض · ' + t.name + ' · ' + L.short
+    };
   }
 
   /* ---------- لوحة المشرف ---------- */
@@ -479,12 +647,12 @@
       return '<tr><td><b>' + esc(t.name) + '</b><div class="muted">' + esc(t.emp || '') + '</div></td><td>' + cells + '</td><td>' + acts + '</td></tr>';
     }).join('');
     app.innerHTML =
-      '<div class="card"><div class="dash-head"><div><h1>لوحة المشرف الفني</h1><p class="muted">سجلات الفنيين المحفوظة على هذا الجهاز، تقييم الأسئلة المفتوحة، والسماح بإعادة الاختبار بعد إعادة التدريب.</p></div>' +
+      '<div class="card"><div class="dash-head"><div><h1>لوحة المشرف الفني</h1><p class="muted">' + (cloud ? 'سجلات جميع الفنيين في السجل المشترك،' : 'سجلات الفنيين المحفوظة على هذا الجهاز،') + ' تقييم الأسئلة المفتوحة، والسماح بإعادة الاختبار بعد إعادة التدريب.</p></div>' +
       '<div class="actions" style="margin-top:0"><button class="btn btn-ghost btn-sm" id="exp">تصدير نسخة احتياطية</button>' +
       '<label class="btn btn-ghost btn-sm">استيراد نسخة<input type="file" id="imp" accept=".json" hidden></label>' +
-      '<button class="btn btn-ghost btn-sm" id="chpin">تغيير الرمز السري</button>' +
+      (cloud ? '' : '<button class="btn btn-ghost btn-sm" id="chpin">تغيير الرمز السري</button>') +
       '<button class="btn btn-ghost btn-sm" id="sup-out">خروج المشرف</button></div></div>' +
-      (state.pin === DEFAULT_SUPERVISOR_PIN ? '<p class="error">تنبيه: الرمز السري ما زال الافتراضي (١٢٣٤). غيّره الآن.</p>' : '') +
+      (!cloud && state.pin === DEFAULT_SUPERVISOR_PIN ? '<p class="error">تنبيه: الرمز السري ما زال الافتراضي (١٢٣٤). غيّره الآن.</p>' : '') +
       (ids.length ? '<div class="table-scroll"><table class="grid"><thead><tr><th>الفني</th><th>المستويات (آخر درجة)</th><th>إجراءات</th></tr></thead><tbody>' + rows + '</tbody></table></div>'
         : '<p class="muted">لا توجد سجلات فنيين على هذا الجهاز بعد.</p>') + '</div>';
 
@@ -507,14 +675,21 @@
       b.onclick = function () {
         var id = b.getAttribute('data-del'), t = state.techs[id];
         confirmBox('حذف سجل الفني', 'سيتم حذف جميع نتائج ' + esc(t.name) + ' من هذا الجهاز نهائياً. صدّر نسخة احتياطية أولاً إذا لزم.', 'حذف', function () {
+          if (cloud && t._uid) cloud.db.doc('results/' + t._uid + '/techs/' + t._doc).delete().catch(function () { showToast('تعذّر الحذف من السجل المشترك.'); });
           delete state.techs[id]; if (state.current === id) state.current = null; save(); renderSupervisor();
         });
       };
     });
     document.getElementById('exp').onclick = function () {
-      var blob = new Blob([JSON.stringify(state, null, 1)], { type: 'application/json' });
-      var a = document.createElement('a'); a.href = URL.createObjectURL(blob);
-      a.download = 'SabraTek_assessment_backup_' + new Date().toISOString().slice(0, 10) + '.json'; a.click();
+      var out = { techs: {} };
+      Object.keys(state.techs).forEach(function (k) { out.techs[k] = techBody(state.techs[k]); });
+      var text = JSON.stringify(out, null, 1), fn = 'SabraTek_assessment_backup_' + new Date().toISOString().slice(0, 10) + '.json';
+      var dlP = window.claude && typeof window.claude.use === 'function' ? window.claude.use('downloads') : Promise.resolve(null);
+      dlP.then(function (dl) {
+        if (dl) return dl.save({ filename: fn, data: text }).catch(function (e) { if (!e || e.code !== 'declined') showToast('تعذّر حفظ الملف.'); });
+        var a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+        a.download = fn; a.click();
+      });
     };
     document.getElementById('imp').onchange = function (e) {
       var f = e.target.files[0]; if (!f) return;
@@ -523,13 +698,19 @@
         try {
           var data = JSON.parse(r.result);
           if (!data.techs) throw new Error();
-          Object.keys(data.techs).forEach(function (id) { state.techs[id] = data.techs[id]; });
+          Object.keys(data.techs).forEach(function (id) {
+            var t = data.techs[id];
+            if (cloud) {
+              var nid = cloud.uid + '|' + hashId(String(t.name || id).trim().replace(/\s+/g, ' ').toLowerCase());
+              t._uid = cloud.uid; t._doc = nid.split('|')[1]; t._last = ''; state.techs[nid] = t;
+            } else state.techs[id] = t;
+          });
           save(); renderSupervisor();
-        } catch (err) { alert('ملف غير صالح.'); }
+        } catch (err) { showToast('ملف غير صالح.'); }
       };
       r.readAsText(f);
     };
-    document.getElementById('chpin').onclick = function () {
+    if (!cloud) document.getElementById('chpin').onclick = function () {
       modal('<h3>تغيير الرمز السري</h3><div class="field" style="margin-top:12px"><label>الرمز الجديد (٤ أرقام على الأقل)</label><input type="password" id="np"></div>' +
         '<div class="error" id="np-err"></div><button class="btn btn-primary" data-ok>حفظ</button>', function (m, close) {
         m.querySelector('[data-ok]').onclick = function () {
@@ -573,5 +754,5 @@
     };
   }
 
-  render();
+  boot();
 })();
