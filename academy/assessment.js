@@ -27,7 +27,9 @@
   if (!state.pin) state.pin = DEFAULT_SUPERVISOR_PIN;
 
   /* وضع التخزين: محلي (هذا الجهاز) أو سحابي مشترك عند النشر كرابط على claude.ai */
-  var cloud = null;            // { db, uid, canEdit }
+  var cloud = null;            // { db, uid, isOwner }
+  var APP_LINK = 'https://claude.ai/artifact/Dy2CUWYcSntTNJWHSZmeQe';
+  var DEFAULT_SUP_PHONE = '966509001537';
   var cloudNote = '';
   var writeTimers = {}, writeChains = {}, indexWritten = false;
   var CUR_KEY = 'sabraTek.assessment.current';
@@ -99,11 +101,14 @@
     Promise.all([window.claude.use('db'), window.claude.use('user')]).then(function (r) {
       var db = r[0], user = r[1];
       if (!db || !user) throw { code: 'unavailable' };
-      return Promise.all([user.id(), user.canEdit()]).then(function (v) {
+      return Promise.all([user.id(), user.isOwner()]).then(function (v) {
         if (!v[0]) throw { code: 'unavailable' };
-        var c = { db: db, uid: v[0], canEdit: !!v[1] };
+        var c = { db: db, uid: v[0], isOwner: !!v[1] };
         return withTimeout(db.collection('results/' + c.uid + '/techs').get(), 10000).then(function (snap) {
-          cloud = c; state = { techs: {}, current: null, pin: state.pin };
+          cloud = c; state = { techs: {}, current: null, pin: state.pin, settings: state.settings || {} };
+          db.doc('settings/config').get().then(function (d) {
+            if (d.exists) { state.settings = Object.assign({}, d.data()); }
+          }).catch(function () { /* ignore */ });
           ingest(c.uid, snap);
           indexWritten = snap.size > 0;
           var cur = null; try { cur = localStorage.getItem(CUR_KEY); } catch (e) { /* ignore */ }
@@ -186,11 +191,64 @@
     });
   }
 
+  /* ---------- واتساب ---------- */
+  function normPhone(v) {
+    var d = String(v || '').replace(/[٠-٩]/g, function (c) { return '٠١٢٣٤٥٦٧٨٩'.indexOf(c); }).replace(/\D/g, '');
+    if (d.indexOf('00') === 0) d = d.slice(2);
+    if (/^05\d{8}$/.test(d)) d = '966' + d.slice(1);
+    else if (/^5\d{8}$/.test(d)) d = '966' + d;
+    return d.length >= 9 ? d : '';
+  }
+  function waLink(phone, text) { return 'https://wa.me/' + (phone || '') + '?text=' + encodeURIComponent(text); }
+  function supPhone() { return (state.settings && state.settings.supPhone) || DEFAULT_SUP_PHONE; }
+  var WA_ICON = '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2a10 10 0 0 0-8.6 15.1L2 22l5-1.3A10 10 0 1 0 12 2zm0 18.2a8.2 8.2 0 0 1-4.2-1.1l-.3-.2-3 .8.8-2.9-.2-.3A8.2 8.2 0 1 1 12 20.2zm4.5-6.1c-.2-.1-1.5-.7-1.7-.8s-.4-.1-.6.1-.6.8-.8 1-.3.2-.5.1a6.7 6.7 0 0 1-3.3-2.9c-.3-.4.2-.4.7-1.4a.5.5 0 0 0 0-.4l-.8-1.8c-.2-.5-.4-.4-.6-.4h-.5a1 1 0 0 0-.7.3 3 3 0 0 0-.9 2.2 5.2 5.2 0 0 0 1.1 2.7 11.8 11.8 0 0 0 4.5 4c1.7.7 2.3.8 3.2.6a2.7 2.7 0 0 0 1.8-1.2 2.2 2.2 0 0 0 .2-1.3c-.1-.1-.3-.2-.6-.3z"/></svg>';
+  function waButton(href, label, cls) {
+    return '<a class="btn ' + (cls || 'btn-wa') + '" href="' + esc(href) + '" target="_blank" rel="noopener">' + WA_ICON + '<span>' + esc(label) + '</span></a>';
+  }
+  function resultText(t, L, att) {
+    var dcs = decisionFor(att, L);
+    return 'صبرة تك — نتيجة اختبار الاعتماد الفني\n' +
+      'الفني: ' + t.name + (t.emp ? ' (' + t.emp + ')' : '') + '\n' +
+      'المستوى: ' + L.name + ' (' + L.short + ')\n' +
+      'الدرجة: ' + (att.score == null ? fmtNum(att.mcqPts) + ' من ٨٠ (بانتظار تقييم الأسئلة المفتوحة)' : fmtNum(att.score) + ' من ١٠٠') + '\n' +
+      'درجة النجاح: ' + ar(L.pass) + '٪\n' +
+      'القرار: ' + dcs.label + '\n' +
+      'التاريخ: ' + today(att.date) + '\n' +
+      'ملف PDF مرفق.';
+  }
+  function inviteText(name) {
+    return 'السلام عليكم' + (name ? ' ' + name : '') + '،\n' +
+      'مطلوب منك أداء اختبار الاعتماد الفني في أكاديمية صبرة تك.\n\n' +
+      'رابط الاختبار:\n' + APP_LINK + '\n\n' +
+      'التعليمات:\n' +
+      '١. افتح الرابط من متصفح Chrome وسجّل الدخول بحسابك في claude.ai.\n' +
+      '٢. اكتب اسمك الرباعي ورقم جوالك.\n' +
+      '٣. ابدأ بالمستوى الأول (M1 للميكانيكا أو C1 للكنترول)، ولا يُفتح المستوى التالي إلا بعد الاجتياز.\n' +
+      '٤. بعد التسليم نزّل ملف النتيجة PDF وأرسله عبر واتساب.\n\n' +
+      'م. محمد شعبان — صبرة تك';
+  }
+  function shareResultFlow(tid, code, ai) {
+    var t = state.techs[tid], L = LEVELS[code], att = lvState(t, code).attempts[ai];
+    var text = resultText(t, L, att);
+    var show = function () {
+      modal('<h3>إرسال النتيجة عبر واتساب</h3>' +
+        '<p>تم تنزيل ملف PDF. اضغط أحد الأزرار لفتح واتساب برسالة النتيجة جاهزة، ثم أرفق الملف من «التنزيلات / الملفات» بزر المشبك 📎 قبل الإرسال.</p>' +
+        '<div class="actions" style="flex-direction:column">' +
+        waButton(waLink(supPhone(), text), 'إرسال للمشرف الفني') +
+        waButton(waLink('', text), 'اختيار جهة اتصال أخرى', 'btn-wa-ghost') +
+        '<button class="btn btn-ghost" data-x>إغلاق</button></div>' +
+        '<p class="muted" style="margin-top:10px">ملاحظة: روابط واتساب تنقل النص فقط ولا تسمح بإرفاق الملف تلقائياً.</p>',
+        function (m, close) { m.querySelector('[data-x]').onclick = close; });
+    };
+    exportPDF(tid, code, ai, show);
+  }
+
   /* ---------- التنقل ---------- */
   function setTop() {
     var t = curTech();
     document.getElementById('btn-logout').classList.toggle('hidden', !t);
     document.getElementById('btn-home').classList.toggle('hidden', !t);
+    document.getElementById('btn-supervisor').classList.toggle('hidden', !!cloud && !cloud.isOwner);
   }
   document.getElementById('btn-logout').onclick = function () {
     state.current = null; save(); render();
@@ -198,7 +256,7 @@
   document.getElementById('btn-home').onclick = function () { render(); };
   document.getElementById('btn-supervisor').onclick = function () {
     if (cloud) {
-      if (!cloud.canEdit) { showToast('لوحة المشرف متاحة لمالك الرابط والمحررين فقط.'); return; }
+      if (!cloud.isOwner) { showToast('لوحة المشرف خاصة بالمهندس محمد شعبان فقط.'); return; }
       return loadAllThen(renderSupervisor);
     }
     askPin(renderSupervisor);
@@ -230,6 +288,7 @@
       '<p class="muted">دليل الاعتماد الفني الموحد — بنك اختبارات فنيي الميكانيكا والكنترول لغرف التبريد والتجميد</p></div>' +
       '<div class="field"><label for="f-name">اسم الفني (رباعي) *</label><input id="f-name" autocomplete="name" placeholder="اكتب اسمك كما في الهوية / الإقامة"></div>' +
       '<div class="field"><label for="f-emp">الرقم الوظيفي / رقم الإقامة (اختياري)</label><input id="f-emp" inputmode="numeric"></div>' +
+      '<div class="field"><label for="f-phone">رقم الجوال (واتساب)</label><input id="f-phone" inputmode="tel" placeholder="05xxxxxxxx"></div>' +
       '<div class="error" id="f-err"></div>' +
       '<button class="btn btn-primary" id="f-go" style="width:100%">دخول</button>' +
       '<ul class="rules">' +
@@ -242,6 +301,7 @@
     var go = function () {
       var name = document.getElementById('f-name').value.trim().replace(/\s+/g, ' ');
       var emp = document.getElementById('f-emp').value.trim();
+      var phone = normPhone(document.getElementById('f-phone').value);
       if (name.split(' ').length < 2) {
         document.getElementById('f-err').textContent = 'اكتب الاسم الثلاثي أو الرباعي على الأقل.';
         return;
@@ -252,6 +312,7 @@
         if (cloud) { state.techs[id]._uid = cloud.uid; state.techs[id]._doc = id.split('|')[1]; state.techs[id]._last = ''; }
       }
       else if (emp) state.techs[id].emp = emp;
+      if (phone) state.techs[id].phone = phone;
       state.current = id; save(); render();
     };
     document.getElementById('f-go').onclick = go;
@@ -606,6 +667,7 @@
       '<div class="stat">المحاولة: <b>' + ar(ai + 1) + '</b></div></div>' +
       '<p class="muted" style="margin-top:10px">' + esc(nextMsg) + '</p></div></div>' +
       '<div class="actions"><button class="btn btn-primary" id="pdf">⬇ تصدير PDF (الاختبار مع النتيجة)</button>' +
+      '<button class="btn btn-wa" id="wa-send">' + WA_ICON + '<span>إرسال النتيجة واتساب</span></button>' +
       (fromSupervisor ? '<button class="btn btn-ghost" id="back-sup">رجوع للوحة المشرف</button>' : '<button class="btn btn-ghost" id="back">لوحة المستويات</button>') + '</div>' +
       '<p class="muted" style="margin-top:8px">في نافذة الطباعة اختر «حفظ بتنسيق PDF / Save as PDF» كوجهة.</p>' +
       '</div>' +
@@ -613,13 +675,14 @@
       '<div class="legend"><span class="lg-ok">الإجابة الصحيحة / إجابتك الصحيحة</span><span class="lg-warn">إجابتك الخاطئة</span></div>' +
       reviewHTML(code, att) + '</div>';
     document.getElementById('pdf').onclick = function () { exportPDF(tid, code, ai); };
+    document.getElementById('wa-send').onclick = function () { shareResultFlow(tid, code, ai); };
     var b = document.getElementById('back'); if (b) b.onclick = function () { render(); };
     var bs = document.getElementById('back-sup'); if (bs) bs.onclick = renderSupervisor;
     window.scrollTo(0, 0);
   }
 
   /* ---------- تصدير PDF ---------- */
-  function exportPDF(tid, code, ai) {
+  function exportPDF(tid, code, ai, after) {
     var t = state.techs[tid], L = LEVELS[code], att = lvState(t, code).attempts[ai];
     var key = SEALED.keys[code], dcs = decisionFor(att, L), sec = null;
     var dur = att.started ? Math.max(1, Math.round((att.date - att.started) / 60000)) : null;
@@ -663,14 +726,14 @@
         document.title = fname;
         var restore = function () { document.title = oldTitle; window.removeEventListener('afterprint', restore); };
         window.addEventListener('afterprint', restore);
-        setTimeout(function () { window.print(); }, 60);
+        setTimeout(function () { window.print(); if (after) after(); }, 60);
         return;
       }
       var closeWait = modal('<div style="text-align:center"><div class="spinner"></div><p>جارٍ إنشاء ملف PDF...</p></div>');
       window.SabraPDF.build(pdfModel(t, L, att, ai, dur, dcs)).then(function (blob) {
         closeWait();
         return dl.save({ filename: fname + '.pdf', data: blob });
-      }).then(function () { /* saved */ }, function (e) {
+      }).then(function () { if (after) after(); }, function (e) {
         closeWait();
         if (e && e.code === 'declined') return;
         showToast('تعذّر حفظ ملف PDF' + (e && e.code === 'host_unavailable' ? ' في هذا التطبيق. افتح الرابط من متصفح أو كمبيوتر.' : '. حاول مرة أخرى.'));
@@ -758,8 +821,9 @@
         if (st === 'pending') acts += '<button class="btn btn-accent btn-sm" data-grade="' + esc(id) + '|' + c + '">تقييم ' + LEVELS[c].short + '</button> ';
         if (st === 'failed' || st === 'conditional') acts += '<button class="btn btn-primary btn-sm" data-retake="' + esc(id) + '|' + c + '">السماح بإعادة ' + LEVELS[c].short + '</button> ';
       });
+      if (t.phone) acts += waButton(waLink(t.phone, inviteText(t.name)), 'إرسال الرابط', 'btn-wa btn-sm') + ' ';
       acts += '<button class="btn btn-danger btn-sm" data-del="' + esc(id) + '">حذف</button>';
-      return '<tr><td><b>' + esc(t.name) + '</b><div class="muted">' + esc(t.emp || '') + '</div></td><td>' + cells + '</td><td>' + acts + '</td></tr>';
+      return '<tr><td><b>' + esc(t.name) + '</b><div class="muted">' + esc(t.emp || '') + (t.phone ? '<br><span dir="ltr">+' + esc(t.phone) + '</span>' : '') + '</div></td><td>' + cells + '</td><td>' + acts + '</td></tr>';
     }).join('');
     app.innerHTML =
       '<div class="card"><div class="dash-head"><div><h1>لوحة المشرف الفني</h1><p class="muted">' + (cloud ? 'سجلات جميع الفنيين في السجل المشترك،' : 'سجلات الفنيين المحفوظة على هذا الجهاز،') + ' تقييم الأسئلة المفتوحة، والسماح بإعادة الاختبار بعد إعادة التدريب.</p></div>' +
@@ -768,6 +832,15 @@
       (cloud ? '' : '<button class="btn btn-ghost btn-sm" id="chpin">تغيير الرمز السري</button>') +
       '<button class="btn btn-ghost btn-sm" id="sup-out">خروج المشرف</button></div></div>' +
       (!cloud && state.pin === DEFAULT_SUPERVISOR_PIN ? '<p class="error">تنبيه: الرمز السري ما زال الافتراضي (١٢٣٤). غيّره الآن.</p>' : '') +
+      '<div class="invite"><h3>إرسال رابط الاختبار لفني عبر واتساب</h3>' +
+      '<p class="muted">يُرسل رابط صفحة الفني فقط (لوحة المشرف لا تظهر إلا لحسابك). تأكد أن الفني مضاف في قائمة «Share» بصلاحية Contributor.</p>' +
+      '<div class="invite-grid"><div class="field"><label for="inv-name">اسم الفني</label><input id="inv-name" placeholder="اختياري"></div>' +
+      '<div class="field"><label for="inv-phone">جوال الفني (واتساب) *</label><input id="inv-phone" inputmode="tel" placeholder="05xxxxxxxx"></div></div>' +
+      '<div class="error" id="inv-err"></div><div id="inv-out"></div>' +
+      '<div class="actions" style="margin-top:4px"><button class="btn btn-wa" id="inv-go">' + WA_ICON + '<span>تجهيز رسالة الدعوة</span></button></div>' +
+      '<div class="field" style="margin-top:16px"><label for="sup-phone">رقم واتساب المشرف (تُرسل إليه نتائج الفنيين)</label>' +
+      '<div style="display:flex;gap:8px;flex-wrap:wrap"><input id="sup-phone" inputmode="tel" style="max-width:240px" value="' + esc('0' + supPhone().replace(/^966/, '')) + '">' +
+      '<button class="btn btn-ghost btn-sm" id="sup-phone-save">حفظ</button></div><div class="muted" id="sup-phone-msg"></div></div></div>' +
       (ids.length ? '<div class="table-scroll"><table class="grid"><thead><tr><th>الفني</th><th>المستويات (آخر درجة)</th><th>إجراءات</th></tr></thead><tbody>' + rows + '</tbody></table></div>'
         : '<p class="muted">لا توجد سجلات فنيين على هذا الجهاز بعد.</p>') + '</div>';
 
@@ -836,6 +909,22 @@
       });
     };
     document.getElementById('sup-out').onclick = function () { supUnlocked = false; render(); };
+    document.getElementById('inv-go').onclick = function () {
+      var ph = normPhone(document.getElementById('inv-phone').value), nm = document.getElementById('inv-name').value.trim();
+      var err = document.getElementById('inv-err'), out = document.getElementById('inv-out');
+      if (!ph) { err.textContent = 'اكتب رقم جوال صحيح (مثال: 0501234567).'; out.innerHTML = ''; return; }
+      err.textContent = '';
+      out.innerHTML = '<div class="actions">' + waButton(waLink(ph, inviteText(nm)), 'فتح واتساب وإرسال الدعوة') + '</div>';
+    };
+    document.getElementById('sup-phone-save').onclick = function () {
+      var ph = normPhone(document.getElementById('sup-phone').value), msg = document.getElementById('sup-phone-msg');
+      if (!ph) { msg.textContent = 'رقم غير صحيح.'; return; }
+      state.settings = Object.assign({}, state.settings, { supPhone: ph });
+      if (cloud) {
+        cloud.db.doc('settings/config').set(state.settings).then(function () { msg.textContent = 'تم الحفظ.'; },
+          function () { msg.textContent = 'تعذّر الحفظ، حاول مرة أخرى.'; });
+      } else { save(); msg.textContent = 'تم الحفظ على هذا الجهاز.'; }
+    };
   }
 
   function renderGrade(tid, code) {

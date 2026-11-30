@@ -219,3 +219,14 @@ table.grid th { color: var(--dark); background: var(--g100); font-weight: 700; }
 .speak-opt input { width: 18px; height: 18px; accent-color: var(--primary); }
 .btn.speak-btn.unsupported { opacity: .6; }
 .speak-msg { flex-basis: 100%; background: var(--warn-bg); color: #8a4300; border-radius: 8px; padding: 6px 12px; font-size: .86rem; }
+
+/* WhatsApp */
+.btn-wa { background: #1fa855; color: #fff; }
+.btn-wa:hover { background: #178a45; }
+.btn-wa-ghost { background: #e7f7ee; color: #12753a; }
+.btn-wa svg, .btn-wa-ghost svg { flex: 0 0 auto; }
+.invite { background: var(--g100); border-radius: 12px; padding: 16px 18px; margin: 6px 0 18px; }
+.invite h3 { margin-bottom: 4px; }
+.invite-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0 14px; margin-top: 10px; }
+.invite-grid > * { min-width: 0; }
+a.btn { text-decoration: none; }
