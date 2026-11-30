@@ -327,48 +327,80 @@
   }
 
   /* ---------- القراءة الصوتية ---------- */
-  var speech = { kind: null, t: null, speaking: false, rate: 0.9 };
+  var speech = { kind: null, t: null, speaking: false, ready: false, msg: '' };
   var SPK_KEY = 'sabraTek.assessment.speech';
   var speechPref = { auto: false, slow: false };
   try { speechPref = Object.assign(speechPref, JSON.parse(localStorage.getItem(SPK_KEY)) || {}); } catch (e) { /* ignore */ }
   function saveSpeechPref() { try { localStorage.setItem(SPK_KEY, JSON.stringify(speechPref)); } catch (e) { /* ignore */ } }
-  function useWebSpeech() {
-    if (window.speechSynthesis && window.SpeechSynthesisUtterance) speech.kind = 'web';
-  }
+  function hasWebSpeech() { return !!(window.speechSynthesis && window.SpeechSynthesisUtterance); }
+  function setSpeechMsg(m) { speech.msg = m; updateSpeakUI(); }
   function initSpeech() {
+    var finish = function () { speech.ready = true; updateSpeakUI(); };
+    if (hasWebSpeech()) { try { window.speechSynthesis.getVoices(); window.speechSynthesis.onvoiceschanged = function () {}; } catch (e) { /* ignore */ } }
     if (window.claude && typeof window.claude.use === 'function') {
       window.claude.use('tts').then(function (t) {
         if (t) {
           speech.kind = 'claude'; speech.t = t;
-          t.onState(function (e) { speech.speaking = e.state !== 'idle'; updateSpeakUI(); });
-        } else useWebSpeech();
-        updateSpeakUI();
-      }, function () { useWebSpeech(); updateSpeakUI(); });
-    } else { useWebSpeech(); }
+          t.onState(function (e) {
+            speech.speaking = e.state !== 'idle';
+            if (e.state === 'idle' && e.reason && ['completed', 'viewer_stopped', 'replaced', 'stopped', 'hidden'].indexOf(e.reason) < 0) {
+              setSpeechMsg('توقفت القراءة (' + e.reason + ').');
+            }
+            updateSpeakUI();
+          });
+        } else if (hasWebSpeech()) speech.kind = 'web';
+        finish();
+      }, function () { if (hasWebSpeech()) speech.kind = 'web'; finish(); });
+    } else { if (hasWebSpeech()) speech.kind = 'web'; finish(); }
+  }
+  function webSpeak(lines, rate) {
+    var ss = window.speechSynthesis;
+    try { ss.cancel(); } catch (e) { /* ignore */ }
+    var all = ss.getVoices() || [];
+    var voices = all.filter(function (v) { return /^ar/i.test(v.lang); });
+    if (all.length && !voices.length) setSpeechMsg('لا يوجد صوت عربي مثبت على هذا الجهاز؛ قد تُقرأ الأسئلة بصوت غير عربي. ثبّت اللغة العربية في إعدادات «تحويل النص إلى كلام» بالجهاز.');
+    else setSpeechMsg('');
+    var started = false;
+    lines.forEach(function (x, i) {
+      var u = new SpeechSynthesisUtterance(x);
+      u.lang = voices[0] ? voices[0].lang : 'ar-SA'; if (voices[0]) u.voice = voices[0];
+      u.rate = rate;
+      u.onstart = function () { started = true; speech.speaking = true; updateSpeakUI(); };
+      if (i === lines.length - 1) u.onend = function () { speech.speaking = false; updateSpeakUI(); };
+      u.onerror = function (ev) {
+        speech.speaking = false;
+        if (ev && (ev.error === 'interrupted' || ev.error === 'canceled')) { updateSpeakUI(); return; }
+        setSpeechMsg('تعذّر تشغيل الصوت على هذا الجهاز' + (ev && ev.error ? ' (' + ev.error + ')' : '') + '. جرّب فتح الرابط في متصفح Chrome.');
+      };
+      ss.speak(u);
+    });
+    setTimeout(function () {
+      if (!started && !ss.speaking && !ss.pending) setSpeechMsg('لم يبدأ الصوت. تأكد أن صوت الجهاز غير صامت، أو افتح الرابط في متصفح Chrome.');
+    }, 2500);
   }
   function speakLines(lines) {
     var rate = speechPref.slow ? 0.75 : 0.95;
     if (speech.kind === 'claude') {
-      speech.t.speak(lines.map(function (x) { return { text: x, language: 'ar' }; }), { language: 'ar', rate: rate })
+      setSpeechMsg('');
+      speech.t.speak(lines.map(function (x) { return { text: x }; }), { language: 'ar', rate: rate })
         .catch(function (e) {
-          if (e && e.code === 'not_granted') { speech.kind = null; updateSpeakUI(); }
+          var code = e && e.code;
+          if (code === 'stopped') return;
+          if (code === 'busy' || code === 'rate_limited') { setSpeechMsg('الصوت مشغول الآن، أعد المحاولة بعد لحظات.'); return; }
+          if (hasWebSpeech()) { speech.kind = 'web'; webSpeak(lines, rate); return; }
+          speech.kind = null;
+          setSpeechMsg(code === 'not_granted' ? 'تم إيقاف إذن الصوت لهذه الصفحة. فعّله من قائمة «الأذونات» في أعلى الصفحة ثم أعد التحميل.'
+            : 'تعذّر تشغيل الصوت' + (code ? ' (' + code + ')' : '') + '.');
         });
     } else if (speech.kind === 'web') {
-      var ss = window.speechSynthesis; ss.cancel();
-      var voices = ss.getVoices().filter(function (v) { return /^ar/i.test(v.lang); });
-      lines.forEach(function (x, i) {
-        var u = new SpeechSynthesisUtterance(x);
-        u.lang = voices[0] ? voices[0].lang : 'ar-SA'; if (voices[0]) u.voice = voices[0];
-        u.rate = rate;
-        if (i === 0) u.onstart = function () { speech.speaking = true; updateSpeakUI(); };
-        if (i === lines.length - 1) u.onend = u.onerror = function () { speech.speaking = false; updateSpeakUI(); };
-        ss.speak(u);
-      });
+      webSpeak(lines, rate);
+    } else {
+      setSpeechMsg('القراءة الصوتية غير مدعومة في هذا التطبيق أو المتصفح. افتح الرابط في متصفح Chrome أو Edge (على الكمبيوتر أو الجوال) لتفعيلها.');
     }
   }
   function stopSpeech() {
     if (speech.kind === 'claude' && speech.t) speech.t.stop().catch(function () {});
-    else if (speech.kind === 'web') window.speechSynthesis.cancel();
+    else if (speech.kind === 'web') { try { window.speechSynthesis.cancel(); } catch (e) { /* ignore */ } }
     speech.speaking = false; updateSpeakUI();
   }
   function questionLines(q) {
@@ -378,24 +410,26 @@
     return lines;
   }
   function updateSpeakUI() {
-    var bar = document.getElementById('speak-bar'), btn = document.getElementById('speak-btn');
-    if (!bar) return;
-    bar.classList.toggle('hidden', !speech.kind);
+    var btn = document.getElementById('speak-btn'), msg = document.getElementById('speak-msg');
     if (btn) {
       btn.classList.toggle('speaking', speech.speaking);
+      btn.classList.toggle('unsupported', speech.ready && !speech.kind);
       btn.querySelector('span').textContent = speech.speaking ? 'إيقاف القراءة' : 'استمع للسؤال والاختيارات';
     }
+    if (msg) { msg.textContent = speech.msg; msg.classList.toggle('hidden', !speech.msg); }
   }
   var SPK_ICON = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 5.5a9 9 0 0 1 0 13"/></svg>';
   function speakBarHTML() {
-    return '<div class="speak-bar' + (speech.kind ? '' : ' hidden') + '" id="speak-bar">' +
+    return '<div class="speak-bar" id="speak-bar">' +
       '<button class="btn btn-ghost btn-sm speak-btn" id="speak-btn">' + SPK_ICON + '<span>استمع للسؤال والاختيارات</span></button>' +
       '<label class="speak-opt"><input type="checkbox" id="auto-read"' + (speechPref.auto ? ' checked' : '') + '> قراءة تلقائية لكل سؤال</label>' +
-      '<label class="speak-opt"><input type="checkbox" id="slow-read"' + (speechPref.slow ? ' checked' : '') + '> قراءة بطيئة</label></div>';
+      '<label class="speak-opt"><input type="checkbox" id="slow-read"' + (speechPref.slow ? ' checked' : '') + '> قراءة بطيئة</label>' +
+      '<div class="speak-msg hidden" id="speak-msg"></div></div>';
   }
   function bindSpeakBar(q) {
-    var btn = document.getElementById('speak-btn');
-    btn.onclick = function () { if (speech.speaking) stopSpeech(); else speakLines(questionLines(q)); };
+    document.getElementById('speak-btn').onclick = function () {
+      if (speech.speaking) stopSpeech(); else speakLines(questionLines(q));
+    };
     document.getElementById('auto-read').onchange = function (e) {
       speechPref.auto = e.target.checked; saveSpeechPref();
       if (speechPref.auto) speakLines(questionLines(q)); else stopSpeech();

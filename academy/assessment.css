@@ -217,3 +217,5 @@ table.grid th { color: var(--dark); background: var(--g100); font-weight: 700; }
 .btn.speak-btn.speaking, .btn.speak-btn.speaking:hover { background: var(--primary); color: #fff; }
 .speak-opt { display: inline-flex; align-items: center; gap: 6px; font-size: .88rem; color: var(--g700); cursor: pointer; }
 .speak-opt input { width: 18px; height: 18px; accent-color: var(--primary); }
+.btn.speak-btn.unsupported { opacity: .6; }
+.speak-msg { flex-basis: 100%; background: var(--warn-bg); color: #8a4300; border-radius: 8px; padding: 6px 12px; font-size: .86rem; }
