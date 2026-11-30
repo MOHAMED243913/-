@@ -1,0 +1,577 @@
+/* ==========================================================
+   أكاديمية صبرة تك — نظام اختبارات الاعتماد الفني
+   المرجع: دليل الاعتماد الفني الموحد (الإصدار الأول المدمج)
+   ========================================================== */
+(function () {
+  'use strict';
+
+  /* ---------- الإعدادات ---------- */
+  var DEFAULT_SUPERVISOR_PIN = '1234';      // غيّره من لوحة المشرف بعد أول دخول
+  var STORE_KEY = 'sabraTek.assessment.v1';
+  var LETTERS = ['أ', 'ب', 'ج', 'د'];
+  var BANK = window.SABRA_BANK;
+  var SEALED = JSON.parse(decodeURIComponent(escape(atob(window.SABRA_SEALED))));
+  var LEVELS = {};
+  BANK.levels.forEach(function (l) { LEVELS[l.code] = l; });
+  var ORDER = ['M1', 'M2', 'M3', 'C1', 'C2', 'C3', 'L4', 'L5'];
+
+  /* ---------- التخزين ---------- */
+  function load() {
+    try {
+      var s = JSON.parse(localStorage.getItem(STORE_KEY));
+      if (s && s.techs) return s;
+    } catch (e) { /* ignore */ }
+    return { techs: {}, current: null, pin: DEFAULT_SUPERVISOR_PIN };
+  }
+  var state = load();
+  if (!state.pin) state.pin = DEFAULT_SUPERVISOR_PIN;
+  function save() {
+    try { localStorage.setItem(STORE_KEY, JSON.stringify(state)); }
+    catch (e) { alert('تعذر حفظ البيانات على هذا الجهاز. تأكد من عدم استخدام التصفح الخاص.'); }
+  }
+
+  /* ---------- أدوات ---------- */
+  var app = document.getElementById('app');
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+  function ar(n) { return String(n).replace(/\d/g, function (d) { return '٠١٢٣٤٥٦٧٨٩'[d]; }); }
+  function fmtNum(n) { return ar(Math.round(n * 10) / 10).replace('.', '٫'); }
+  function today(ts) {
+    var d = ts ? new Date(ts) : new Date();
+    return ar(d.getFullYear() + '/' + String(d.getMonth() + 1).padStart(2, '0') + '/' + String(d.getDate()).padStart(2, '0'));
+  }
+  function nowTime(ts) {
+    var d = new Date(ts);
+    return ar(String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0'));
+  }
+  function techId(name) { return name.trim().replace(/\s+/g, ' ').toLowerCase(); }
+  function curTech() { return state.current ? state.techs[state.current] : null; }
+  function lvState(t, code) {
+    if (!t.levels[code]) t.levels[code] = { status: 'new', attempts: [], retakeAllowed: false };
+    return t.levels[code];
+  }
+
+  /* معايير قرار الاعتماد كما وردت في الدليل */
+  function decide(score, pass) {
+    if (score >= 90 && score >= pass) return { key: 'excellent', label: 'معتمد بامتياز', cls: 'd-excellent', passed: true };
+    if (score >= pass) return { key: 'pass', label: 'معتمد', cls: 'd-pass', passed: true };
+    if (score >= pass - 10) return { key: 'conditional', label: 'معتمد مع توصية تدريبية إلزامية', cls: 'd-conditional', passed: false };
+    return { key: 'fail', label: 'غير معتمد — يعاد الاختبار بنموذج مختلف بعد إعادة التدريب', cls: 'd-fail', passed: false };
+  }
+
+  /* حالة كل مستوى للفني: مقفل / متاح / مجتاز / لم يجتز / بانتظار المشرف */
+  function levelStatus(t, code) {
+    var L = LEVELS[code], s = lvState(t, code);
+    if (s.status === 'passed') return 'passed';
+    if (s.status === 'pending') return 'pending';
+    var reqOk = L.req.every(function (r) { return lvState(t, r).status === 'passed'; });
+    if (!reqOk) return 'locked';
+    if ((s.status === 'failed' || s.status === 'conditional') && !s.retakeAllowed) return s.status;
+    return 'open';
+  }
+
+  function reqText(code) {
+    var L = LEVELS[code];
+    if (!L.req.length) return '';
+    return 'يتطلب اجتياز: ' + L.req.map(function (r) { return LEVELS[r].short; }).join(' و ');
+  }
+
+  /* ---------- نافذة حوار ---------- */
+  function modal(html, onMount) {
+    var root = document.getElementById('modal-root');
+    root.innerHTML = '<div class="modal-bg"><div class="modal">' + html + '</div></div>';
+    var close = function () { root.innerHTML = ''; };
+    root.querySelector('.modal-bg').addEventListener('click', function (e) { if (e.target === this) close(); });
+    if (onMount) onMount(root.querySelector('.modal'), close);
+    return close;
+  }
+  function confirmBox(title, text, okLabel, onOk) {
+    modal('<h3>' + title + '</h3><p>' + text + '</p><div class="actions"><button class="btn btn-primary" data-ok>' + okLabel +
+      '</button><button class="btn btn-ghost" data-cancel>إلغاء</button></div>', function (m, close) {
+      m.querySelector('[data-ok]').onclick = function () { close(); onOk(); };
+      m.querySelector('[data-cancel]').onclick = close;
+    });
+  }
+
+  /* ---------- التنقل ---------- */
+  function setTop() {
+    var t = curTech();
+    document.getElementById('btn-logout').classList.toggle('hidden', !t);
+    document.getElementById('btn-home').classList.toggle('hidden', !t);
+  }
+  document.getElementById('btn-logout').onclick = function () {
+    state.current = null; save(); render();
+  };
+  document.getElementById('btn-home').onclick = function () { render(); };
+  document.getElementById('btn-supervisor').onclick = function () { askPin(renderSupervisor); };
+
+  function render() {
+    setTop();
+    window.scrollTo(0, 0);
+    var t = curTech();
+    if (!t) return renderLogin();
+    if (t.draft) return renderExam();
+    renderDashboard();
+  }
+
+  /* ---------- شاشة الدخول ---------- */
+  function renderLogin() {
+    app.innerHTML =
+      '<div class="card login">' +
+      '<div class="hero"><div class="icon">🧑‍🔧</div><h1>اختبار الاعتماد الفني</h1>' +
+      '<p class="muted">دليل الاعتماد الفني الموحد — بنك اختبارات فنيي الميكانيكا والكنترول لغرف التبريد والتجميد</p></div>' +
+      '<div class="field"><label for="f-name">اسم الفني (رباعي) *</label><input id="f-name" autocomplete="name" placeholder="اكتب اسمك كما في الهوية / الإقامة"></div>' +
+      '<div class="field"><label for="f-emp">الرقم الوظيفي / رقم الإقامة (اختياري)</label><input id="f-emp" inputmode="numeric"></div>' +
+      '<div class="error" id="f-err"></div>' +
+      '<button class="btn btn-primary" id="f-go" style="width:100%">دخول</button>' +
+      '<ul class="rules">' +
+      '<li>يبدأ كل فني إلزامياً من المستوى الأول (M1 للميكانيكا و C1 للكنترول).</li>' +
+      '<li>لا يُفتح أي مستوى إلا بعد اجتياز المستوى الذي قبله بدرجة النجاح المحددة.</li>' +
+      '<li>المستوى الرابع الشامل يتطلب اجتياز M3 و C3 معاً، والخامس يتطلب اجتياز الرابع.</li>' +
+      '<li>كل اختبار ٥٠ سؤالاً، الدرجة من ١٠٠، وتظهر الإجابات الصحيحة بعد التسليم فقط.</li>' +
+      '<li>إذا سبق لك الدخول، اكتب نفس الاسم لاستكمال مسارك.</li>' +
+      '</ul></div>';
+    var go = function () {
+      var name = document.getElementById('f-name').value.trim().replace(/\s+/g, ' ');
+      var emp = document.getElementById('f-emp').value.trim();
+      if (name.split(' ').length < 2) {
+        document.getElementById('f-err').textContent = 'اكتب الاسم الثلاثي أو الرباعي على الأقل.';
+        return;
+      }
+      var id = techId(name);
+      if (!state.techs[id]) state.techs[id] = { name: name, emp: emp, created: Date.now(), levels: {} };
+      else if (emp) state.techs[id].emp = emp;
+      state.current = id; save(); render();
+    };
+    document.getElementById('f-go').onclick = go;
+    document.getElementById('f-name').addEventListener('keydown', function (e) { if (e.key === 'Enter') go(); });
+  }
+
+  /* ---------- لوحة المستويات ---------- */
+  function levelCard(t, code) {
+    var L = LEVELS[code], st = levelStatus(t, code), s = lvState(t, code);
+    var last = s.attempts[s.attempts.length - 1];
+    var badge = {
+      open: '<span class="badge b-open">متاح</span>',
+      locked: '<span class="badge b-locked">🔒 مقفل</span>',
+      passed: '<span class="badge b-passed">✔ مجتاز</span>',
+      failed: '<span class="badge b-failed">غير معتمد</span>',
+      conditional: '<span class="badge b-failed">توصية تدريبية</span>',
+      pending: '<span class="badge b-pending">بانتظار تقييم المشرف</span>'
+    }[st];
+    var body = '<div class="lvl-meta">التخصص: <b>' + esc(L.spec) + '</b> · الخبرة: <b>' + esc(L.exp) + '</b></div>' +
+      '<div class="lvl-meta">المسمى عند الاجتياز: <b>' + esc(L.title) + '</b></div>' +
+      '<div class="lvl-meta">درجة النجاح: <b>' + ar(L.pass) + '٪</b> · عدد الأسئلة: <b>٥٠</b></div>';
+    if (last && last.score != null) body += '<div class="lvl-meta">آخر نتيجة: <b>' + fmtNum(last.score) + ' / ١٠٠</b> (' + today(last.date) + ')</div>';
+    var btn = '';
+    if (st === 'open') btn = '<button class="btn btn-primary btn-sm" data-start="' + code + '">' + (s.attempts.length ? 'إعادة الاختبار' : 'ابدأ الاختبار') + '</button>';
+    else if (st === 'locked') btn = '<div class="lvl-meta">' + reqText(code) + '</div>';
+    else if (st === 'failed' || st === 'conditional') btn = '<div class="lvl-meta">إعادة الاختبار تتطلب إعادة التدريب وموافقة المشرف الفني.</div>';
+    if (last) btn += '<button class="btn btn-ghost btn-sm" data-view="' + code + '">عرض النتيجة وتصدير PDF</button>';
+    return '<div class="lvl ' + st + (st === 'locked' ? ' locked' : '') + '"><div class="lvl-top"><h3>' + esc(L.name) +
+      '</h3><span class="code">' + esc(L.short) + '</span></div>' + badge + body + btn + '</div>';
+  }
+
+  function renderDashboard() {
+    var t = curTech();
+    var passed = ORDER.filter(function (c) { return lvState(t, c).status === 'passed'; });
+    var topTitle = passed.length ? LEVELS[passed[passed.length - 1]].title : 'لم يُعتمد بعد';
+    app.innerHTML =
+      '<div class="dash-head"><div><h1>مرحباً، ' + esc(t.name) + '</h1>' +
+      '<div class="muted">' + (t.emp ? 'الرقم: ' + esc(t.emp) + ' · ' : '') + 'آخر اعتماد: <b>' + esc(topTitle) + '</b> · المستويات المجتازة: ' + ar(passed.length) + ' من ٨</div></div></div>' +
+      '<div class="track"><div class="track-title"><span class="dot"></span><h2>مسار الميكانيكا</h2></div><div class="levels">' +
+      ['M1', 'M2', 'M3'].map(function (c) { return levelCard(t, c); }).join('') + '</div></div>' +
+      '<div class="track"><div class="track-title"><span class="dot" style="background:var(--accent)"></span><h2>مسار الكنترول والكهرباء</h2></div><div class="levels">' +
+      ['C1', 'C2', 'C3'].map(function (c) { return levelCard(t, c); }).join('') + '</div></div>' +
+      '<div class="track"><div class="track-title"><span class="dot" style="background:var(--dark)"></span><h2>المستويات الشاملة (ميكانيكا + كنترول)</h2></div><div class="levels">' +
+      ['L4', 'L5'].map(function (c) { return levelCard(t, c); }).join('') + '</div></div>' +
+      '<p class="muted" style="margin-top:22px">الاختبار النظري شرط لدخول التقييم العملي، ولا يُمنح الاعتماد النهائي إلا باجتياز الاختبارين معاً وتوقيع المشرف الفني.</p>';
+    app.querySelectorAll('[data-start]').forEach(function (b) {
+      b.onclick = function () {
+        var code = b.getAttribute('data-start'), L = LEVELS[code];
+        confirmBox('بدء اختبار ' + esc(L.short), esc(L.name) + ' — ٥٠ سؤالاً، درجة النجاح ' + ar(L.pass) +
+          '٪. لن تظهر الإجابات الصحيحة إلا بعد التسليم. تُحفظ إجاباتك تلقائياً إذا أُغلقت الصفحة.', 'ابدأ الآن', function () { startExam(code); });
+      };
+    });
+    app.querySelectorAll('[data-view]').forEach(function (b) {
+      b.onclick = function () {
+        var code = b.getAttribute('data-view'), s = lvState(t, code);
+        renderResult(state.current, code, s.attempts.length - 1);
+      };
+    });
+  }
+
+  /* ---------- الاختبار ---------- */
+  function startExam(code) {
+    var t = curTech(), s = lvState(t, code);
+    if (levelStatus(t, code) !== 'open') { render(); return; }
+    s.retakeAllowed = false;
+    t.draft = { code: code, answers: {}, open: {}, idx: 0, started: Date.now() };
+    save(); render();
+  }
+
+  function isAnswered(d, q) {
+    return q.open ? !!(d.open[q.n] && d.open[q.n].trim()) : d.answers[q.n] != null;
+  }
+
+  function renderExam() {
+    var t = curTech(), d = t.draft, L = LEVELS[d.code], qs = L.questions;
+    var q = qs[d.idx];
+    var answered = qs.filter(function (x) { return isAnswered(d, x); }).length;
+    var body;
+    if (q.open) {
+      body = '<p class="muted">سؤال تحليلي مفتوح — اكتب إجابتك كاملة، ويقيّمها المشرف الفني وفق جدول المعايير.</p>' +
+        '<textarea class="open-answer" id="open-ans" placeholder="اكتب إجابتك هنا...">' + esc(d.open[q.n] || '') + '</textarea>';
+    } else {
+      body = '<div class="opts">' + q.o.map(function (o, i) {
+        return '<button class="opt' + (d.answers[q.n] === i ? ' selected' : '') + '" data-opt="' + i + '"><span class="letter">' +
+          LETTERS[i] + '</span><span>' + esc(o) + '</span></button>';
+      }).join('') + '</div>';
+    }
+    var last = d.idx === qs.length - 1;
+    app.innerHTML =
+      '<div class="card">' +
+      '<div class="exam-head"><div><h2>' + esc(L.name) + ' <span class="code">' + esc(L.short) + '</span></h2>' +
+      '<div class="muted">' + esc(t.name) + '</div></div>' +
+      '<div class="muted">تمت الإجابة: <b>' + ar(answered) + '</b> من ' + ar(qs.length) + '</div></div>' +
+      '<div class="progress"><span style="width:' + (answered / qs.length * 100) + '%"></span></div>' +
+      '<div class="section-name">' + esc(q.s) + '</div>' +
+      '<div class="q-num">السؤال ' + ar(q.n) + ' من ' + ar(qs.length) + '</div>' +
+      '<div class="q-text">' + esc(q.q) + '</div>' + body +
+      '<div class="nav"><button class="btn btn-ghost" id="prev"' + (d.idx === 0 ? ' disabled' : '') + '>→ السابق</button>' +
+      (last ? '<button class="btn btn-accent" id="finish">تسليم الاختبار</button>'
+        : '<button class="btn btn-primary" id="next">التالي ←</button>') + '</div>' +
+      '<div class="palette">' + qs.map(function (x, i) {
+        return '<button class="' + (isAnswered(d, x) ? 'done' : '') + (i === d.idx ? ' cur' : '') + '" data-go="' + i + '">' + ar(x.n) + '</button>';
+      }).join('') + '</div>' +
+      '<div class="actions"><button class="btn btn-accent btn-sm" id="finish2">تسليم الاختبار</button>' +
+      '<button class="btn btn-danger btn-sm" id="abort">إلغاء الاختبار</button></div>' +
+      '</div>';
+
+    var go = function (i) { d.idx = Math.max(0, Math.min(qs.length - 1, i)); save(); renderExam(); window.scrollTo(0, 0); };
+    app.querySelectorAll('[data-opt]').forEach(function (b) {
+      b.onclick = function () {
+        d.answers[q.n] = +b.getAttribute('data-opt'); save();
+        if (!last) setTimeout(function () { go(d.idx + 1); }, 220); else renderExam();
+      };
+    });
+    var ta = document.getElementById('open-ans');
+    if (ta) ta.addEventListener('input', function () { d.open[q.n] = ta.value; save(); });
+    document.getElementById('prev').onclick = function () { go(d.idx - 1); };
+    var nx = document.getElementById('next'); if (nx) nx.onclick = function () { go(d.idx + 1); };
+    app.querySelectorAll('[data-go]').forEach(function (b) { b.onclick = function () { go(+b.getAttribute('data-go')); }; });
+    var fin = function () {
+      var missing = qs.filter(function (x) { return !isAnswered(d, x); });
+      if (missing.length) {
+        modal('<h3>لم تكتمل الإجابات</h3><p>يجب الإجابة على جميع الأسئلة قبل التسليم. الأسئلة المتبقية: ' +
+          missing.map(function (x) { return ar(x.n); }).join('، ') + '</p><button class="btn btn-primary" data-x>الانتقال لأول سؤال متبقٍ</button>',
+          function (m, close) { m.querySelector('[data-x]').onclick = function () { close(); go(qs.indexOf(missing[0])); }; });
+        return;
+      }
+      confirmBox('تسليم الاختبار', 'بعد التسليم لا يمكن تعديل الإجابات. هل تريد التسليم الآن؟', 'نعم، سلّم', submitExam);
+    };
+    var f1 = document.getElementById('finish'); if (f1) f1.onclick = fin;
+    document.getElementById('finish2').onclick = fin;
+    document.getElementById('abort').onclick = function () {
+      confirmBox('إلغاء الاختبار', 'سيتم حذف جميع إجاباتك في هذا الاختبار ويمكنك البدء من جديد لاحقاً. متأكد؟', 'نعم، إلغاء', function () {
+        delete t.draft; save(); render();
+      });
+    };
+  }
+
+  /* التصحيح: درجتان لكل سؤال؛ الأسئلة المفتوحة (المستوى الخامس) يقيّمها المشرف من ١٠ وتحوَّل إلى درجتين */
+  function grade(code, answers, openScores) {
+    var key = SEALED.keys[code], L = LEVELS[code];
+    var correct = 0, wrong = 0, mcq = 0, hasOpen = false, openPts = 0, openGraded = true;
+    L.questions.forEach(function (q) {
+      if (q.open) {
+        hasOpen = true;
+        var v = openScores ? openScores[q.n] : null;
+        if (v == null || v === '') openGraded = false; else openPts += (+v) / 10 * 2;
+      } else {
+        mcq++;
+        if (answers[q.n] === +key[q.n - 1]) correct++; else wrong++;
+      }
+    });
+    var mcqPts = correct * 2;
+    return { correct: correct, wrong: wrong, mcq: mcq, mcqPts: mcqPts, hasOpen: hasOpen, openPts: openPts,
+      complete: !hasOpen || openGraded, score: hasOpen && !openGraded ? null : mcqPts + openPts };
+  }
+
+  function applyResult(t, code, att) {
+    var s = lvState(t, code), L = LEVELS[code];
+    var g = grade(code, att.answers, att.openScores);
+    att.correct = g.correct; att.wrong = g.wrong; att.mcqPts = g.mcqPts; att.openPts = g.openPts;
+    if (!g.complete) { att.score = null; att.decision = 'pending'; s.status = 'pending'; return; }
+    att.score = g.score;
+    var dcs = decide(g.score, L.pass);
+    att.decision = dcs.key;
+    s.status = dcs.passed ? 'passed' : (dcs.key === 'conditional' ? 'conditional' : 'failed');
+  }
+
+  function submitExam() {
+    var t = curTech(), d = t.draft, s = lvState(t, d.code);
+    var att = { date: Date.now(), started: d.started, answers: d.answers, open: d.open, openScores: null };
+    s.attempts.push(att);
+    applyResult(t, d.code, att);
+    delete t.draft; save();
+    renderResult(state.current, d.code, s.attempts.length - 1);
+  }
+
+  /* ---------- النتيجة والمراجعة ---------- */
+  function decisionFor(att, L) {
+    if (att.decision === 'pending') return { label: 'بانتظار تقييم المشرف للأسئلة المفتوحة', cls: 'd-pending' };
+    return decide(att.score, L.pass);
+  }
+
+  function reviewHTML(code, att) {
+    var key = SEALED.keys[code], L = LEVELS[code], sec = null, out = '';
+    L.questions.forEach(function (q) {
+      if (q.s !== sec) { sec = q.s; out += '<h3 style="margin-top:18px;color:var(--primary)">' + esc(sec) + '</h3>'; }
+      if (q.open) {
+        var sc = att.openScores && att.openScores[q.n] != null ? ' — تقييم المشرف: ' + fmtNum(att.openScores[q.n]) + ' / ١٠' : ' — بانتظار التقييم';
+        out += '<div class="review-q"><div class="q-num">السؤال ' + ar(q.n) + sc + '</div><div class="q-text">' + esc(q.q) +
+          '</div><div class="open-box">' + esc(att.open[q.n] || '') + '</div></div>';
+        return;
+      }
+      var ans = att.answers[q.n], ok = +key[q.n - 1], right = ans === ok;
+      out += '<div class="review-q"><div class="q-num">السؤال ' + ar(q.n) + ' <span class="q-flag ' + (right ? 'ok">صحيحة ✔' : 'no">خاطئة ✘') +
+        '</span></div><div class="q-text">' + esc(q.q) + '</div>' +
+        q.o.map(function (o, i) {
+          var cls = '', tag = '';
+          if (i === ok) { cls = 'correct'; tag = ans === ok ? 'إجابتك — صحيحة' : 'الإجابة الصحيحة'; }
+          else if (i === ans) { cls = 'wrong'; tag = 'إجابتك — خاطئة'; }
+          return '<div class="r-opt ' + cls + '"><span class="letter">' + LETTERS[i] + ')</span><span>' + esc(o) + '</span>' +
+            (tag ? '<span class="r-tag">' + tag + '</span>' : '') + '</div>';
+        }).join('') + '</div>';
+    });
+    return out;
+  }
+
+  function renderResult(tid, code, ai, fromSupervisor) {
+    setTop();
+    var t = state.techs[tid], L = LEVELS[code], s = lvState(t, code), att = s.attempts[ai];
+    var dcs = decisionFor(att, L);
+    var pct = att.score == null ? att.mcqPts : att.score;
+    var color = att.score == null ? 'var(--accent)' : (att.score >= L.pass ? 'var(--ok)' : 'var(--warn)');
+    var next = ORDER.filter(function (c) { return LEVELS[c].req.indexOf(code) >= 0; });
+    var nextMsg = '';
+    if (att.decision === 'excellent' || att.decision === 'pass') {
+      var opened = next.filter(function (c) { return levelStatus(t, c) === 'open'; });
+      nextMsg = opened.length ? 'تم فتح: ' + opened.map(function (c) { return LEVELS[c].name; }).join('، ') :
+        (next.length ? 'المستوى التالي (' + next.map(function (c) { return LEVELS[c].short; }).join('، ') + ') ' + reqText(next[0]) : 'أتممت أعلى مستوى اعتماد نظري.');
+    } else if (att.decision === 'conditional' || att.decision === 'fail') {
+      nextMsg = 'لم يتم فتح المستوى التالي. المطلوب: درجة ' + ar(L.pass) + ' فأعلى. إعادة الاختبار بعد إعادة التدريب وموافقة المشرف الفني.';
+    } else {
+      nextMsg = 'درجة الأسئلة الاختيارية: ' + fmtNum(att.mcqPts) + ' من ٨٠. تُستكمل النتيجة بعد تقييم المشرف للأسئلة المفتوحة (٢٠ درجة).';
+    }
+    app.innerHTML =
+      '<div class="card">' +
+      '<div class="score-wrap"><div class="ring" style="background:conic-gradient(' + color + ' ' + (pct * 3.6) + 'deg, var(--g100) 0)">' +
+      '<div style="position:absolute;inset:12px;background:#fff;border-radius:50%"></div>' +
+      '<div class="val" style="position:relative">' + (att.score == null ? fmtNum(att.mcqPts) : fmtNum(att.score)) +
+      '<small>' + (att.score == null ? 'من ٨٠ (مبدئي)' : 'من ١٠٠') + '</small></div></div>' +
+      '<div><div class="muted">' + esc(t.name) + (t.emp ? ' · ' + esc(t.emp) : '') + ' · ' + today(att.date) + '</div>' +
+      '<h1>' + esc(L.name) + ' <span class="code">' + esc(L.short) + '</span></h1>' +
+      '<div class="decision ' + dcs.cls + '">' + esc(dcs.label) + '</div>' +
+      '<div class="stats"><div class="stat">درجة النجاح: <b>' + ar(L.pass) + '٪</b></div>' +
+      '<div class="stat">صحيحة: <b>' + ar(att.correct) + '</b></div><div class="stat">خاطئة: <b>' + ar(att.wrong) + '</b></div>' +
+      '<div class="stat">المحاولة: <b>' + ar(ai + 1) + '</b></div></div>' +
+      '<p class="muted" style="margin-top:10px">' + esc(nextMsg) + '</p></div></div>' +
+      '<div class="actions"><button class="btn btn-primary" id="pdf">⬇ تصدير PDF (الاختبار مع النتيجة)</button>' +
+      (fromSupervisor ? '<button class="btn btn-ghost" id="back-sup">رجوع للوحة المشرف</button>' : '<button class="btn btn-ghost" id="back">لوحة المستويات</button>') + '</div>' +
+      '<p class="muted" style="margin-top:8px">في نافذة الطباعة اختر «حفظ بتنسيق PDF / Save as PDF» كوجهة.</p>' +
+      '</div>' +
+      '<div class="card" style="margin-top:18px"><h2>مراجعة الإجابات</h2>' +
+      '<div class="legend"><span class="lg-ok">الإجابة الصحيحة / إجابتك الصحيحة</span><span class="lg-warn">إجابتك الخاطئة</span></div>' +
+      reviewHTML(code, att) + '</div>';
+    document.getElementById('pdf').onclick = function () { exportPDF(tid, code, ai); };
+    var b = document.getElementById('back'); if (b) b.onclick = function () { render(); };
+    var bs = document.getElementById('back-sup'); if (bs) bs.onclick = renderSupervisor;
+    window.scrollTo(0, 0);
+  }
+
+  /* ---------- تصدير PDF ---------- */
+  function exportPDF(tid, code, ai) {
+    var t = state.techs[tid], L = LEVELS[code], att = lvState(t, code).attempts[ai];
+    var key = SEALED.keys[code], dcs = decisionFor(att, L), sec = null;
+    var dur = att.started ? Math.max(1, Math.round((att.date - att.started) / 60000)) : null;
+    var qhtml = L.questions.map(function (q) {
+      var h = '';
+      if (q.s !== sec) { sec = q.s; h += '<div class="p-sec">' + esc(sec) + '</div>'; }
+      if (q.open) {
+        var sc = att.openScores && att.openScores[q.n] != null ? fmtNum(att.openScores[q.n]) + ' / ١٠' : 'بانتظار التقييم';
+        return h + '<div class="p-q"><div class="qt">' + ar(q.n) + '. ' + esc(q.q) + ' <span style="color:#a86b00">[' + sc + ']</span></div>' +
+          '<div class="p-open">' + esc(att.open[q.n] || '') + '</div></div>';
+      }
+      var ans = att.answers[q.n], ok = +key[q.n - 1];
+      return h + '<div class="p-q"><div class="qt">' + ar(q.n) + '. ' + esc(q.q) + (ans === ok ? ' ✔' : ' ✘') + '</div>' +
+        q.o.map(function (o, i) {
+          var cls = i === ok ? 'correct' : (i === ans ? 'wrong' : '');
+          var tag = i === ok ? (ans === ok ? ' — إجابة الفني (صحيحة)' : ' — الإجابة الصحيحة') : (i === ans ? ' — إجابة الفني (خاطئة)' : '');
+          return '<div class="p-o ' + cls + '">' + LETTERS[i] + ') ' + esc(o) + tag + '</div>';
+        }).join('') + '</div>';
+    }).join('');
+    document.getElementById('print-root').innerHTML =
+      '<div class="p-head"><div><div class="t1">صبرة تك — Sabra Tek</div><div class="t2">دليل الاعتماد الفني الموحد — أكاديمية صبرة تك</div></div>' +
+      '<div style="text-align:left"><div class="t1" style="font-size:13pt">نتيجة الاختبار النظري</div><div class="t2">' + esc(L.header) + '</div></div></div>' +
+      '<table class="p-info"><tr><td class="k">اسم الفني</td><td>' + esc(t.name) + '</td><td class="k">الرقم</td><td>' + esc(t.emp || '—') + '</td></tr>' +
+      '<tr><td class="k">المستوى</td><td>' + esc(L.name) + ' (' + esc(L.short) + ')</td><td class="k">التخصص</td><td>' + esc(L.spec) + '</td></tr>' +
+      '<tr><td class="k">تاريخ الاختبار</td><td>' + today(att.date) + ' — ' + nowTime(att.date) + '</td><td class="k">المحاولة / المدة</td><td>' + ar(ai + 1) + (dur ? ' / ' + ar(dur) + ' دقيقة' : '') + '</td></tr></table>' +
+      '<div class="p-score"><div><div>الدرجة</div><div class="big">' + (att.score == null ? fmtNum(att.mcqPts) + ' / ٨٠' : fmtNum(att.score) + ' / ١٠٠') + '</div></div>' +
+      '<div><div>درجة النجاح</div><div class="big">' + ar(L.pass) + '٪</div></div>' +
+      '<div><div>صحيحة / خاطئة</div><div class="big">' + ar(att.correct) + ' / ' + ar(att.wrong) + '</div></div>' +
+      '<div style="flex:1.6"><div>قرار الاعتماد</div><div class="big" style="font-size:12.5pt;padding-top:6px">' + esc(dcs.label) + '</div>' +
+      (att.decision === 'excellent' || att.decision === 'pass' ? '<div>المسمى: ' + esc(L.title) + '</div>' : '') + '</div></div>' +
+      '<div style="font-size:9pt;margin-bottom:6px">الأخضر: الإجابة الصحيحة · البرتقالي: إجابة الفني الخاطئة</div>' +
+      qhtml +
+      '<div class="p-note">معايير القرار: ٩٠–١٠٠ معتمد بامتياز / درجة النجاح فأعلى: معتمد / أقل من درجة النجاح بعشر درجات: معتمد مع توصية تدريبية إلزامية / دون ذلك: غير معتمد ويعاد الاختبار بنموذج مختلف بعد إعادة التدريب. ' +
+      'الاختبار النظري شرط لدخول التقييم العملي (وزن لا يقل عن ٤٠٪ من القرار النهائي)، ولا يُمنح الاعتماد النهائي إلا باجتياز الاختبارين معاً وتوقيع المشرف الفني. جميع الضغوط بوحدة PSI.</div>' +
+      '<div class="p-sign"><div>توقيع الفني</div><div>توقيع المشرف الفني</div><div>اعتماد الإدارة — م. محمد شعبان</div></div>';
+    var oldTitle = document.title;
+    document.title = 'SabraTek_' + code + '_' + t.name.replace(/\s+/g, '_') + '_' + new Date(att.date).toISOString().slice(0, 10);
+    var restore = function () { document.title = oldTitle; window.removeEventListener('afterprint', restore); };
+    window.addEventListener('afterprint', restore);
+    setTimeout(function () { window.print(); }, 60);
+  }
+
+  /* ---------- لوحة المشرف ---------- */
+  var supUnlocked = false;
+  function askPin(cb) {
+    if (supUnlocked) return cb();
+    modal('<h3>دخول المشرف الفني</h3><div class="field" style="margin-top:12px"><label>الرمز السري</label><input type="password" id="pin" inputmode="numeric"></div>' +
+      '<div class="error" id="pin-err"></div><div class="actions"><button class="btn btn-primary" data-ok>دخول</button><button class="btn btn-ghost" data-c>إلغاء</button></div>',
+      function (m, close) {
+        var inp = m.querySelector('#pin'); inp.focus();
+        var ok = function () {
+          if (inp.value === state.pin) { supUnlocked = true; close(); cb(); }
+          else m.querySelector('#pin-err').textContent = 'الرمز غير صحيح.';
+        };
+        m.querySelector('[data-ok]').onclick = ok;
+        inp.addEventListener('keydown', function (e) { if (e.key === 'Enter') ok(); });
+        m.querySelector('[data-c]').onclick = close;
+      });
+  }
+
+  function renderSupervisor() {
+    document.getElementById('btn-home').classList.remove('hidden');
+    var ids = Object.keys(state.techs).sort(function (a, b) { return state.techs[b].created - state.techs[a].created; });
+    var rows = ids.map(function (id) {
+      var t = state.techs[id];
+      var cells = ORDER.map(function (c) {
+        var st = levelStatus(t, c), s = lvState(t, c), last = s.attempts[s.attempts.length - 1];
+        var bg = { passed: 'var(--ok-bg);color:var(--ok)', failed: 'var(--warn-bg);color:var(--warn)', conditional: 'var(--warn-bg);color:var(--warn)',
+          pending: '#fff6e0;color:#a86b00', open: '#e3f3fc;color:var(--primary)', locked: 'var(--g100);color:var(--g500)' }[st];
+        var txt = LEVELS[c].short.replace('+', '') + (last && last.score != null ? ' ' + fmtNum(last.score) : '');
+        return '<span class="mini" style="background:' + bg + '">' + esc(txt) + '</span>';
+      }).join('');
+      var acts = '';
+      ORDER.forEach(function (c) {
+        var s = lvState(t, c), st = levelStatus(t, c);
+        if (s.attempts.length) acts += '<button class="btn btn-ghost btn-sm" data-res="' + esc(id) + '|' + c + '">نتيجة ' + LEVELS[c].short + '</button> ';
+        if (st === 'pending') acts += '<button class="btn btn-accent btn-sm" data-grade="' + esc(id) + '|' + c + '">تقييم ' + LEVELS[c].short + '</button> ';
+        if (st === 'failed' || st === 'conditional') acts += '<button class="btn btn-primary btn-sm" data-retake="' + esc(id) + '|' + c + '">السماح بإعادة ' + LEVELS[c].short + '</button> ';
+      });
+      acts += '<button class="btn btn-danger btn-sm" data-del="' + esc(id) + '">حذف</button>';
+      return '<tr><td><b>' + esc(t.name) + '</b><div class="muted">' + esc(t.emp || '') + '</div></td><td>' + cells + '</td><td>' + acts + '</td></tr>';
+    }).join('');
+    app.innerHTML =
+      '<div class="card"><div class="dash-head"><div><h1>لوحة المشرف الفني</h1><p class="muted">سجلات الفنيين المحفوظة على هذا الجهاز، تقييم الأسئلة المفتوحة، والسماح بإعادة الاختبار بعد إعادة التدريب.</p></div>' +
+      '<div class="actions" style="margin-top:0"><button class="btn btn-ghost btn-sm" id="exp">تصدير نسخة احتياطية</button>' +
+      '<label class="btn btn-ghost btn-sm">استيراد نسخة<input type="file" id="imp" accept=".json" hidden></label>' +
+      '<button class="btn btn-ghost btn-sm" id="chpin">تغيير الرمز السري</button>' +
+      '<button class="btn btn-ghost btn-sm" id="sup-out">خروج المشرف</button></div></div>' +
+      (state.pin === DEFAULT_SUPERVISOR_PIN ? '<p class="error">تنبيه: الرمز السري ما زال الافتراضي (١٢٣٤). غيّره الآن.</p>' : '') +
+      (ids.length ? '<div class="table-scroll"><table class="grid"><thead><tr><th>الفني</th><th>المستويات (آخر درجة)</th><th>إجراءات</th></tr></thead><tbody>' + rows + '</tbody></table></div>'
+        : '<p class="muted">لا توجد سجلات فنيين على هذا الجهاز بعد.</p>') + '</div>';
+
+    var split = function (v) { return v.split('|'); };
+    app.querySelectorAll('[data-res]').forEach(function (b) {
+      b.onclick = function () { var p = split(b.getAttribute('data-res')); renderResult(p[0], p[1], lvState(state.techs[p[0]], p[1]).attempts.length - 1, true); };
+    });
+    app.querySelectorAll('[data-grade]').forEach(function (b) {
+      b.onclick = function () { var p = split(b.getAttribute('data-grade')); renderGrade(p[0], p[1]); };
+    });
+    app.querySelectorAll('[data-retake]').forEach(function (b) {
+      b.onclick = function () {
+        var p = split(b.getAttribute('data-retake')), t = state.techs[p[0]];
+        confirmBox('السماح بإعادة الاختبار', 'أؤكد أن ' + esc(t.name) + ' أتم إعادة التدريب على مستوى ' + LEVELS[p[1]].short + '.', 'تأكيد', function () {
+          lvState(t, p[1]).retakeAllowed = true; save(); renderSupervisor();
+        });
+      };
+    });
+    app.querySelectorAll('[data-del]').forEach(function (b) {
+      b.onclick = function () {
+        var id = b.getAttribute('data-del'), t = state.techs[id];
+        confirmBox('حذف سجل الفني', 'سيتم حذف جميع نتائج ' + esc(t.name) + ' من هذا الجهاز نهائياً. صدّر نسخة احتياطية أولاً إذا لزم.', 'حذف', function () {
+          delete state.techs[id]; if (state.current === id) state.current = null; save(); renderSupervisor();
+        });
+      };
+    });
+    document.getElementById('exp').onclick = function () {
+      var blob = new Blob([JSON.stringify(state, null, 1)], { type: 'application/json' });
+      var a = document.createElement('a'); a.href = URL.createObjectURL(blob);
+      a.download = 'SabraTek_assessment_backup_' + new Date().toISOString().slice(0, 10) + '.json'; a.click();
+    };
+    document.getElementById('imp').onchange = function (e) {
+      var f = e.target.files[0]; if (!f) return;
+      var r = new FileReader();
+      r.onload = function () {
+        try {
+          var data = JSON.parse(r.result);
+          if (!data.techs) throw new Error();
+          Object.keys(data.techs).forEach(function (id) { state.techs[id] = data.techs[id]; });
+          save(); renderSupervisor();
+        } catch (err) { alert('ملف غير صالح.'); }
+      };
+      r.readAsText(f);
+    };
+    document.getElementById('chpin').onclick = function () {
+      modal('<h3>تغيير الرمز السري</h3><div class="field" style="margin-top:12px"><label>الرمز الجديد (٤ أرقام على الأقل)</label><input type="password" id="np"></div>' +
+        '<div class="error" id="np-err"></div><button class="btn btn-primary" data-ok>حفظ</button>', function (m, close) {
+        m.querySelector('[data-ok]').onclick = function () {
+          var v = m.querySelector('#np').value.trim();
+          if (v.length < 4) { m.querySelector('#np-err').textContent = 'الرمز قصير جداً.'; return; }
+          state.pin = v; save(); close(); renderSupervisor();
+        };
+      });
+    };
+    document.getElementById('sup-out').onclick = function () { supUnlocked = false; render(); };
+  }
+
+  function renderGrade(tid, code) {
+    var t = state.techs[tid], L = LEVELS[code], s = lvState(t, code), ai = s.attempts.length - 1, att = s.attempts[ai];
+    var opens = L.questions.filter(function (q) { return q.open; });
+    var rub = BANK.rubric.map(function (r) { return '<li>' + esc(r[0]) + ' — ' + ar(r[1]) + '٪</li>'; }).join('');
+    app.innerHTML =
+      '<div class="card"><h1>تقييم الأسئلة المفتوحة — ' + esc(L.short) + '</h1>' +
+      '<p class="muted">' + esc(t.name) + ' · درجة الأسئلة الاختيارية: ' + fmtNum(att.mcqPts) + ' من ٨٠. قيّم كل سؤال من ١٠ درجات وفق الجدول؛ تُحوَّل كل ١٠ درجات إلى درجتين من الدرجة الكلية.</p>' +
+      '<div class="rules"><b>جدول تقييم الأسئلة المفتوحة (١٠ درجات لكل سؤال):</b><ul style="margin-top:6px">' + rub + '</ul></div>' +
+      opens.map(function (q) {
+        var v = att.openScores && att.openScores[q.n] != null ? att.openScores[q.n] : '';
+        return '<div class="grade-q" style="margin-top:12px"><div class="q-num">السؤال ' + ar(q.n) + '</div><div class="q-text" style="font-size:1rem">' + esc(q.q) + '</div>' +
+          '<div class="open-box">' + esc(att.open[q.n] || '') + '</div>' +
+          '<div class="model"><b>عناصر الإجابة النموذجية:</b> ' + esc(SEALED.model[q.n] || '') + '</div>' +
+          '<div style="margin-top:10px">الدرجة (٠–١٠): <input type="number" min="0" max="10" step="0.5" data-sc="' + q.n + '" value="' + esc(v) + '"></div></div>';
+      }).join('') +
+      '<div class="error" id="g-err"></div><div class="actions"><button class="btn btn-primary" id="g-save">اعتماد التقييم واحتساب النتيجة</button>' +
+      '<button class="btn btn-ghost" id="g-back">رجوع</button></div></div>';
+    document.getElementById('g-back').onclick = renderSupervisor;
+    document.getElementById('g-save').onclick = function () {
+      var sc = {}, bad = false;
+      app.querySelectorAll('[data-sc]').forEach(function (inp) {
+        var v = parseFloat(inp.value);
+        if (isNaN(v) || v < 0 || v > 10) bad = true; else sc[inp.getAttribute('data-sc')] = v;
+      });
+      if (bad) { document.getElementById('g-err').textContent = 'أدخل درجة صحيحة بين ٠ و ١٠ لكل سؤال.'; return; }
+      att.openScores = sc; att.gradedAt = Date.now();
+      applyResult(t, code, att); save();
+      renderResult(tid, code, ai, true);
+    };
+  }
+
+  render();
+})();
