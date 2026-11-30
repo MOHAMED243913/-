@@ -210,3 +210,10 @@ table.grid th { color: var(--dark); background: var(--g100); font-weight: 700; }
   #app, .topbar, .modal-bg { display: none !important; }
   #print-root { display: block; }
 }
+
+/* Read-aloud */
+.speak-bar { display: flex; align-items: center; gap: 10px 16px; flex-wrap: wrap; margin: -6px 0 16px; }
+.speak-btn svg { flex: 0 0 auto; }
+.btn.speak-btn.speaking, .btn.speak-btn.speaking:hover { background: var(--primary); color: #fff; }
+.speak-opt { display: inline-flex; align-items: center; gap: 6px; font-size: .88rem; color: var(--g700); cursor: pointer; }
+.speak-opt input { width: 18px; height: 18px; accent-color: var(--primary); }

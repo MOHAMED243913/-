@@ -326,6 +326,85 @@
     return q.open ? !!(d.open[q.n] && d.open[q.n].trim()) : d.answers[q.n] != null;
   }
 
+  /* ---------- القراءة الصوتية ---------- */
+  var speech = { kind: null, t: null, speaking: false, rate: 0.9 };
+  var SPK_KEY = 'sabraTek.assessment.speech';
+  var speechPref = { auto: false, slow: false };
+  try { speechPref = Object.assign(speechPref, JSON.parse(localStorage.getItem(SPK_KEY)) || {}); } catch (e) { /* ignore */ }
+  function saveSpeechPref() { try { localStorage.setItem(SPK_KEY, JSON.stringify(speechPref)); } catch (e) { /* ignore */ } }
+  function useWebSpeech() {
+    if (window.speechSynthesis && window.SpeechSynthesisUtterance) speech.kind = 'web';
+  }
+  function initSpeech() {
+    if (window.claude && typeof window.claude.use === 'function') {
+      window.claude.use('tts').then(function (t) {
+        if (t) {
+          speech.kind = 'claude'; speech.t = t;
+          t.onState(function (e) { speech.speaking = e.state !== 'idle'; updateSpeakUI(); });
+        } else useWebSpeech();
+        updateSpeakUI();
+      }, function () { useWebSpeech(); updateSpeakUI(); });
+    } else { useWebSpeech(); }
+  }
+  function speakLines(lines) {
+    var rate = speechPref.slow ? 0.75 : 0.95;
+    if (speech.kind === 'claude') {
+      speech.t.speak(lines.map(function (x) { return { text: x, language: 'ar' }; }), { language: 'ar', rate: rate })
+        .catch(function (e) {
+          if (e && e.code === 'not_granted') { speech.kind = null; updateSpeakUI(); }
+        });
+    } else if (speech.kind === 'web') {
+      var ss = window.speechSynthesis; ss.cancel();
+      var voices = ss.getVoices().filter(function (v) { return /^ar/i.test(v.lang); });
+      lines.forEach(function (x, i) {
+        var u = new SpeechSynthesisUtterance(x);
+        u.lang = voices[0] ? voices[0].lang : 'ar-SA'; if (voices[0]) u.voice = voices[0];
+        u.rate = rate;
+        if (i === 0) u.onstart = function () { speech.speaking = true; updateSpeakUI(); };
+        if (i === lines.length - 1) u.onend = u.onerror = function () { speech.speaking = false; updateSpeakUI(); };
+        ss.speak(u);
+      });
+    }
+  }
+  function stopSpeech() {
+    if (speech.kind === 'claude' && speech.t) speech.t.stop().catch(function () {});
+    else if (speech.kind === 'web') window.speechSynthesis.cancel();
+    speech.speaking = false; updateSpeakUI();
+  }
+  function questionLines(q) {
+    var lines = ['السؤال ' + ar(q.n) + '.', q.q];
+    if (q.open) lines.push('سؤال تحليلي مفتوح، اكتب إجابتك كاملة.');
+    else q.o.forEach(function (o, i) { lines.push('الخيار ' + LETTERS[i] + ': ' + o); });
+    return lines;
+  }
+  function updateSpeakUI() {
+    var bar = document.getElementById('speak-bar'), btn = document.getElementById('speak-btn');
+    if (!bar) return;
+    bar.classList.toggle('hidden', !speech.kind);
+    if (btn) {
+      btn.classList.toggle('speaking', speech.speaking);
+      btn.querySelector('span').textContent = speech.speaking ? 'إيقاف القراءة' : 'استمع للسؤال والاختيارات';
+    }
+  }
+  var SPK_ICON = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 5.5a9 9 0 0 1 0 13"/></svg>';
+  function speakBarHTML() {
+    return '<div class="speak-bar' + (speech.kind ? '' : ' hidden') + '" id="speak-bar">' +
+      '<button class="btn btn-ghost btn-sm speak-btn" id="speak-btn">' + SPK_ICON + '<span>استمع للسؤال والاختيارات</span></button>' +
+      '<label class="speak-opt"><input type="checkbox" id="auto-read"' + (speechPref.auto ? ' checked' : '') + '> قراءة تلقائية لكل سؤال</label>' +
+      '<label class="speak-opt"><input type="checkbox" id="slow-read"' + (speechPref.slow ? ' checked' : '') + '> قراءة بطيئة</label></div>';
+  }
+  function bindSpeakBar(q) {
+    var btn = document.getElementById('speak-btn');
+    btn.onclick = function () { if (speech.speaking) stopSpeech(); else speakLines(questionLines(q)); };
+    document.getElementById('auto-read').onchange = function (e) {
+      speechPref.auto = e.target.checked; saveSpeechPref();
+      if (speechPref.auto) speakLines(questionLines(q)); else stopSpeech();
+    };
+    document.getElementById('slow-read').onchange = function (e) { speechPref.slow = e.target.checked; saveSpeechPref(); };
+    updateSpeakUI();
+    if (speechPref.auto && speech.kind) speakLines(questionLines(q));
+  }
+
   function renderExam() {
     var t = curTech(), d = t.draft, L = LEVELS[d.code], qs = L.questions;
     var q = qs[d.idx];
@@ -349,7 +428,7 @@
       '<div class="progress"><span style="width:' + (answered / qs.length * 100) + '%"></span></div>' +
       '<div class="section-name">' + esc(q.s) + '</div>' +
       '<div class="q-num">السؤال ' + ar(q.n) + ' من ' + ar(qs.length) + '</div>' +
-      '<div class="q-text">' + esc(q.q) + '</div>' + body +
+      '<div class="q-text">' + esc(q.q) + '</div>' + speakBarHTML() + body +
       '<div class="nav"><button class="btn btn-ghost" id="prev"' + (d.idx === 0 ? ' disabled' : '') + '>→ السابق</button>' +
       (last ? '<button class="btn btn-accent" id="finish">تسليم الاختبار</button>'
         : '<button class="btn btn-primary" id="next">التالي ←</button>') + '</div>' +
@@ -360,7 +439,8 @@
       '<button class="btn btn-danger btn-sm" id="abort">إلغاء الاختبار</button></div>' +
       '</div>';
 
-    var go = function (i) { d.idx = Math.max(0, Math.min(qs.length - 1, i)); save(); renderExam(); window.scrollTo(0, 0); };
+    bindSpeakBar(q);
+    var go = function (i) { d.idx = Math.max(0, Math.min(qs.length - 1, i)); save(); if (!speechPref.auto) stopSpeech(); renderExam(); window.scrollTo(0, 0); };
     app.querySelectorAll('[data-opt]').forEach(function (b) {
       b.onclick = function () {
         d.answers[q.n] = +b.getAttribute('data-opt'); save();
@@ -386,7 +466,7 @@
     document.getElementById('finish2').onclick = fin;
     document.getElementById('abort').onclick = function () {
       confirmBox('إلغاء الاختبار', 'سيتم حذف جميع إجاباتك في هذا الاختبار ويمكنك البدء من جديد لاحقاً. متأكد؟', 'نعم، إلغاء', function () {
-        delete t.draft; save(); render();
+        stopSpeech(); delete t.draft; save(); render();
       });
     };
   }
@@ -422,6 +502,7 @@
   }
 
   function submitExam() {
+    stopSpeech();
     var t = curTech(), d = t.draft, s = lvState(t, d.code);
     var att = { date: Date.now(), started: d.started, answers: d.answers, open: d.open, openScores: null };
     s.attempts.push(att);
@@ -754,5 +835,6 @@
     };
   }
 
+  initSpeech();
   boot();
 })();
