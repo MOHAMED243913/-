@@ -44,6 +44,7 @@
     return o;
   }
   function cloudWrite(t) {
+    if (t._remote) return;
     var path = 'results/' + t._uid + '/techs/' + t._doc;
     var body = techBody(t), json = JSON.stringify(body);
     if (json === t._last) return;
@@ -70,7 +71,11 @@
     }, 500);
   }
   function saveLocal() {
-    try { localStorage.setItem(STORE_KEY, JSON.stringify(state)); }
+    try {
+      var copy = Object.assign({}, state, { techs: {} });
+      Object.keys(state.techs).forEach(function (k) { if (!state.techs[k]._remote) copy.techs[k] = state.techs[k]; });
+      localStorage.setItem(STORE_KEY, JSON.stringify(copy));
+    }
     catch (e) { /* storage unavailable */ }
   }
   function save() {
@@ -95,8 +100,140 @@
       state.techs[key] = body;
     });
   }
+  /* ---------- مزامنة الرابط العام مع Supabase ---------- */
+  var SB_URL = 'https://ykkblbvbhowuqlaowayk.supabase.co';
+  var SB_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Inlra2JsYnZiaG93dXFsYW93YXlrIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTQ3NDU2NjYsImV4cCI6MjExMDMyMTY2Nn0.6fszTN5dpSAIf0MjLNoE3kzZrMWIXRb2CcuyLlBrFfg';
+  var SB_PROJECT = 'ykkblbvbhowuqlaowayk';
+  var DEV_KEY = 'sabraTek.assessment.device', APPLIED_KEY = 'sabraTek.assessment.applied';
+  function isPublic() { return !(window.claude && typeof window.claude.use === 'function') && /^https?:$/.test(location.protocol); }
+  function deviceId() {
+    var id = null;
+    try { id = localStorage.getItem(DEV_KEY); } catch (e) { /* ignore */ }
+    if (!id || !/^[0-9a-f-]{36}$/.test(id)) {
+      id = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() :
+        'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function (c) { var r = Math.random() * 16 | 0; return (c === 'x' ? r : (r & 3 | 8)).toString(16); });
+      try { localStorage.setItem(DEV_KEY, id); } catch (e) { /* ignore */ }
+    }
+    return id;
+  }
+  function techKeyOf(t) { return hashId(t.name.trim().replace(/\s+/g, ' ').toLowerCase()); }
+  function sbRpc(fn, body) {
+    return fetch(SB_URL + '/rest/v1/rpc/' + fn, {
+      method: 'POST',
+      headers: { 'apikey': SB_KEY, 'Authorization': 'Bearer ' + SB_KEY, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    }).then(function (r) { if (!r.ok) throw new Error('http ' + r.status); return r.json(); });
+  }
+  function pushAttempt(t, code, ai) {
+    var att = lvState(t, code).attempts[ai];
+    return sbRpc('academy_submit', { p: {
+      device_id: deviceId(), tech_key: techKeyOf(t), name: t.name, emp: t.emp || '', phone: t.phone || '',
+      level: code, attempt_no: ai + 1, attempt_date: att.date, started: att.started || '',
+      score: att.score == null ? '' : att.score, mcq_pts: att.mcqPts, correct: att.correct, wrong: att.wrong,
+      decision: att.decision, answers: att.answers, open_answers: att.open || {}
+    } }).then(function () { att.synced = true; save(); });
+  }
+  function syncPublic() {
+    if (!isPublic()) return Promise.resolve();
+    var jobs = [];
+    Object.keys(state.techs).forEach(function (k) {
+      var t = state.techs[k];
+      ORDER.forEach(function (c) {
+        var s = t.levels[c]; if (!s) return;
+        s.attempts.forEach(function (a, i) { if (!a.synced) jobs.push(function () { return pushAttempt(t, c, i); }); });
+      });
+    });
+    var chain = jobs.reduce(function (p, j) { return p.then(j); }, Promise.resolve());
+    return chain.catch(function () { /* offline: retry next load */ }).then(function () {
+      return sbRpc('academy_updates', { p_device: deviceId() });
+    }).then(function (acts) {
+      if (!Array.isArray(acts)) return;
+      var applied = [];
+      try { applied = JSON.parse(localStorage.getItem(APPLIED_KEY)) || []; } catch (e) { applied = []; }
+      var changed = false;
+      acts.forEach(function (a) {
+        if (applied.indexOf(a.id) >= 0) return;
+        var t = null;
+        Object.keys(state.techs).forEach(function (k) { if (techKeyOf(state.techs[k]) === a.tech_key) t = state.techs[k]; });
+        if (!t || !LEVELS[a.level]) return;
+        var s = lvState(t, a.level), att = s.attempts[a.attempt_no - 1];
+        if (a.kind === 'retake' && s.attempts.length === a.attempt_no && (s.status === 'failed' || s.status === 'conditional')) {
+          s.retakeAllowed = true; changed = true;
+        } else if (a.kind === 'grade' && att && a.payload && a.payload.scores) {
+          att.openScores = a.payload.scores; att.gradedAt = Date.parse(a.created_at) || Date.now();
+          applyResult(t, a.level, att); changed = true;
+        }
+        applied.push(a.id);
+      });
+      try { localStorage.setItem(APPLIED_KEY, JSON.stringify(applied)); } catch (e) { /* ignore */ }
+      if (changed) { save(); var cur = curTech(); if (cur && !cur.draft) render(); }
+    }).catch(function () { /* offline */ });
+  }
+
+  /* ---------- قراءة نتائج الرابط العام في لوحة المشرف (عبر موصل Supabase لحسابك) ---------- */
+  var mcpP = null;
+  function sbSql(query) {
+    if (!mcpP) mcpP = window.claude.use('mcp');
+    return mcpP.then(function (mcp) {
+      if (!mcp) throw { code: 'unavailable' };
+      return mcp.callTool('Supabase', 'execute_sql', { project_id: SB_PROJECT, query: query });
+    }).then(function (res) {
+      var pl = res && res.payload;
+      if (Array.isArray(pl)) return pl;
+      var txt = typeof pl === 'string' ? pl : (pl && typeof pl.result === 'string' ? pl.result :
+        (res && res.content && res.content[0] && res.content[0].text) || '');
+      if (txt && txt.charAt(0) === '{') { try { var o = JSON.parse(txt); if (typeof o.result === 'string') txt = o.result; } catch (e) { /* ignore */ } }
+      var m = /<untrusted-data-[^>]*>([\s\S]*?)<\/untrusted-data-/.exec(txt);
+      var body = (m ? m[1] : txt).trim();
+      var i = body.indexOf('['), j = body.lastIndexOf(']');
+      if (i < 0 || j < i) return [];
+      return JSON.parse(body.slice(i, j + 1));
+    });
+  }
+  function sqlStr(v) { var tag = '$q' + Math.random().toString(36).slice(2, 8) + '$'; return tag + String(v) + tag; }
+  function loadRemote() {
+    return sbSql('select device_id, tech_key, name, emp, phone, level, attempt_no, attempt_date, started, score, mcq_pts, correct, wrong, decision, answers, open_answers, open_scores, ' +
+      '(select count(*) from academy_actions a where a.device_id = r.device_id and a.tech_key = r.tech_key and a.level = r.level and a.kind = \'retake\' and a.attempt_no = r.attempt_no) as retakes ' +
+      'from academy_results r order by created_at asc limit 2000').then(function (rows) {
+      Object.keys(state.techs).forEach(function (k) { if (state.techs[k]._remote) delete state.techs[k]; });
+      rows.forEach(function (r) {
+        if (!LEVELS[r.level]) return;
+        var key = 'pub|' + r.device_id + '|' + r.tech_key;
+        var t = state.techs[key];
+        if (!t) t = state.techs[key] = { name: r.name, emp: r.emp || '', phone: r.phone || '', created: +r.attempt_date, levels: {}, _remote: true, _device: r.device_id, _tkey: r.tech_key };
+        var s = lvState(t, r.level);
+        s.attempts[r.attempt_no - 1] = {
+          date: +r.attempt_date, started: r.started ? +r.started : null, answers: r.answers || {}, open: r.open_answers || {},
+          openScores: r.open_scores || null, score: r.score == null ? null : +r.score, mcqPts: +r.mcq_pts, correct: +r.correct, wrong: +r.wrong, decision: r.decision
+        };
+        s.status = { excellent: 'passed', pass: 'passed', conditional: 'conditional', fail: 'failed', pending: 'pending' }[r.decision];
+        s.retakeAllowed = +r.retakes > 0 && s.attempts.length === r.attempt_no;
+      });
+      Object.keys(state.techs).forEach(function (k) {
+        var t = state.techs[k]; if (!t._remote) return;
+        ORDER.forEach(function (c) { if (t.levels[c]) t.levels[c].attempts = t.levels[c].attempts.filter(Boolean); });
+      });
+      return rows.length;
+    });
+  }
+  function remoteGrade(t, code, ai, att) {
+    var where = ' where device_id = ' + sqlStr(t._device) + '::uuid and tech_key = ' + sqlStr(t._tkey) + ' and level = ' + sqlStr(code) + ' and attempt_no = ' + (ai + 1);
+    return sbSql('update academy_results set open_scores = ' + sqlStr(JSON.stringify(att.openScores)) + '::jsonb, score = ' + (+att.score) +
+      ', decision = ' + sqlStr(att.decision) + where + '; insert into academy_actions (device_id, tech_key, level, kind, attempt_no, payload) values (' +
+      sqlStr(t._device) + '::uuid, ' + sqlStr(t._tkey) + ', ' + sqlStr(code) + ', \'grade\', ' + (ai + 1) + ', ' + sqlStr(JSON.stringify({ scores: att.openScores })) + '::jsonb) returning id');
+  }
+  function remoteRetake(t, code) {
+    var n = lvState(t, code).attempts.length;
+    return sbSql('insert into academy_actions (device_id, tech_key, level, kind, attempt_no) values (' + sqlStr(t._device) + '::uuid, ' +
+      sqlStr(t._tkey) + ', ' + sqlStr(code) + ', \'retake\', ' + n + ') returning id');
+  }
+  function remoteDelete(t) {
+    return sbSql('delete from academy_actions where device_id = ' + sqlStr(t._device) + '::uuid and tech_key = ' + sqlStr(t._tkey) +
+      '; delete from academy_results where device_id = ' + sqlStr(t._device) + '::uuid and tech_key = ' + sqlStr(t._tkey) + ' returning id');
+  }
+
   function boot() {
-    if (!window.claude || typeof window.claude.use !== 'function') { render(); return; }
+    if (!window.claude || typeof window.claude.use !== 'function') { render(); syncPublic(); return; }
     app.innerHTML = '<div class="card" style="text-align:center"><div class="spinner"></div><p class="muted">جارٍ تحميل السجلات...</p></div>';
     Promise.all([window.claude.use('db'), window.claude.use('user')]).then(function (r) {
       var db = r[0], user = r[1];
@@ -281,12 +418,18 @@
   };
   function loadAllThen(cb) {
     app.innerHTML = '<div class="card" style="text-align:center"><div class="spinner"></div><p class="muted">جارٍ تحميل سجلات جميع الفنيين...</p></div>';
+    remoteNote = '';
     withTimeout(cloud.db.collection('results').get(), 10000).then(function (snap) {
       return Promise.all(snap.docs.map(function (d) {
         return cloud.db.collection('results/' + d.id + '/techs').get().then(function (ts) { ingest(d.id, ts); });
       }));
-    }).then(cb, function () { showToast('تعذّر تحميل السجلات المشتركة الآن. حاول بعد قليل.'); cb(); });
+    }).then(function () {
+      return loadRemote().catch(function (e) {
+        remoteNote = 'تعذّر جلب نتائج الرابط العام من Supabase' + (e && e.code ? ' (' + e.code + ')' : '') + '. تأكد أن موصل Supabase متصل بحسابك واسمح للصفحة باستخدامه.';
+      });
+    }).then(function () { cb(); }, function () { showToast('تعذّر تحميل السجلات المشتركة الآن. حاول بعد قليل.'); cb(); });
   }
+  var remoteNote = '';
 
   function render() {
     setTop();
@@ -622,6 +765,11 @@
     applyResult(t, d.code, att);
     delete t.draft; save();
     renderResult(state.current, d.code, s.attempts.length - 1);
+    if (isPublic()) pushAttempt(t, d.code, s.attempts.length - 1).then(function () {
+      var el = document.getElementById('sync-note'); if (el) el.textContent = '✓ تم إرسال النتيجة إلى المشرف الفني تلقائياً.';
+    }, function () {
+      var el = document.getElementById('sync-note'); if (el) el.textContent = 'لم تُرسل النتيجة تلقائياً (لا يوجد اتصال). ستُرسل عند فتح الصفحة لاحقاً، أو أرسلها عبر واتساب.';
+    });
   }
 
   /* ---------- النتيجة والمراجعة ---------- */
@@ -687,6 +835,7 @@
       '<div class="actions"><button class="btn btn-primary" id="pdf">⬇ تصدير PDF (الاختبار مع النتيجة)</button>' +
       '<button class="btn btn-wa" id="wa-send">' + WA_ICON + '<span>إرسال النتيجة واتساب</span></button>' +
       (fromSupervisor ? '<button class="btn btn-ghost" id="back-sup">رجوع للوحة المشرف</button>' : '<button class="btn btn-ghost" id="back">لوحة المستويات</button>') + '</div>' +
+      '<p class="muted" id="sync-note" style="margin-top:8px;color:var(--ok);font-weight:700"></p>' +
       '<p class="muted" style="margin-top:8px">في نافذة الطباعة اختر «حفظ بتنسيق PDF / Save as PDF» كوجهة.</p>' +
       '</div>' +
       '<div class="card" style="margin-top:18px"><h2>مراجعة الإجابات</h2>' +
@@ -849,7 +998,7 @@
       });
       if (t.phone) acts += waButton(waLink(t.phone, inviteText(t.name)), 'إرسال الرابط', 'btn-wa btn-sm') + ' ';
       acts += '<button class="btn btn-danger btn-sm" data-del="' + esc(id) + '">حذف</button>';
-      return '<tr><td><b>' + esc(t.name) + '</b><div class="muted">' + esc(t.emp || '') + (t.phone ? '<br><span dir="ltr">+' + esc(t.phone) + '</span>' : '') + '</div></td><td>' + cells + '</td><td>' + acts + '</td></tr>';
+      return '<tr><td><b>' + esc(t.name) + '</b>' + (t._remote ? ' <span class="mini" style="background:#e3f3fc;color:var(--primary)">رابط عام</span>' : '') + '<div class="muted">' + esc(t.emp || '') + (t.phone ? '<br><span dir="ltr">+' + esc(t.phone) + '</span>' : '') + '</div></td><td>' + cells + '</td><td>' + acts + '</td></tr>';
     }).join('');
     app.innerHTML =
       '<div class="card"><div class="dash-head"><div><h1>لوحة المشرف الفني</h1><p class="muted">' + (cloud ? 'سجلات جميع الفنيين في السجل المشترك،' : 'سجلات الفنيين المحفوظة على هذا الجهاز،') + ' تقييم الأسئلة المفتوحة، والسماح بإعادة الاختبار بعد إعادة التدريب.</p></div>' +
@@ -858,6 +1007,8 @@
       (cloud ? '' : '<button class="btn btn-ghost btn-sm" id="chpin">تغيير الرمز السري</button>') +
       '<button class="btn btn-ghost btn-sm" id="sup-out">خروج المشرف</button></div></div>' +
       (!cloud && state.pin === DEFAULT_SUPERVISOR_PIN ? '<p class="error">تنبيه: الرمز السري ما زال الافتراضي (١٢٣٤). غيّره الآن.</p>' : '') +
+      (remoteNote ? '<div class="banner">' + esc(remoteNote) + '</div>' : '') +
+      (cloud ? '<div class="actions" style="margin:0 0 12px"><button class="btn btn-primary btn-sm" id="reload-remote">تحديث نتائج الفنيين</button></div>' : '') +
       '<div class="invite"><h3>إرسال رابط الاختبار لفني عبر واتساب</h3>' +
       '<p class="muted">يُرسل رابط صفحة الاختبار العامة فقط (بدون رابط Claude وبدون لوحة المشرف). الفني لا يحتاج حساباً، ويرسل لك نتيجته PDF عبر واتساب.</p>' +
       '<div class="invite-grid"><div class="field"><label for="inv-name">اسم الفني</label><input id="inv-name" placeholder="اختياري"></div>' +
@@ -873,7 +1024,7 @@
       (ids.length ? '<div class="table-scroll"><table class="grid"><thead><tr><th>الفني</th><th>المستويات (آخر درجة)</th><th>إجراءات</th></tr></thead><tbody>' + rows + '</tbody></table></div>'
         : '<p class="muted">لا توجد سجلات فنيين على هذا الجهاز بعد.</p>') + '</div>';
 
-    var split = function (v) { return v.split('|'); };
+    var split = function (v) { var i = v.lastIndexOf('|'); return [v.slice(0, i), v.slice(i + 1)]; };
     app.querySelectorAll('[data-res]').forEach(function (b) {
       b.onclick = function () { var p = split(b.getAttribute('data-res')); renderResult(p[0], p[1], lvState(state.techs[p[0]], p[1]).attempts.length - 1, true); };
     });
@@ -884,6 +1035,7 @@
       b.onclick = function () {
         var p = split(b.getAttribute('data-retake')), t = state.techs[p[0]];
         confirmBox('السماح بإعادة الاختبار', 'أؤكد أن ' + esc(t.name) + ' أتم إعادة التدريب على مستوى ' + LEVELS[p[1]].short + '.', 'تأكيد', function () {
+          if (t._remote) { remoteRetake(t, p[1]).then(function () { lvState(t, p[1]).retakeAllowed = true; renderSupervisor(); }, function () { showToast('تعذّر الحفظ في Supabase.'); }); return; }
           lvState(t, p[1]).retakeAllowed = true; save(); renderSupervisor();
         });
       };
@@ -892,7 +1044,8 @@
       b.onclick = function () {
         var id = b.getAttribute('data-del'), t = state.techs[id];
         confirmBox('حذف سجل الفني', 'سيتم حذف جميع نتائج ' + esc(t.name) + ' من هذا الجهاز نهائياً. صدّر نسخة احتياطية أولاً إذا لزم.', 'حذف', function () {
-          if (cloud && t._uid) cloud.db.doc('results/' + t._uid + '/techs/' + t._doc).delete().catch(function () { showToast('تعذّر الحذف من السجل المشترك.'); });
+          if (t._remote) remoteDelete(t).catch(function () { showToast('تعذّر الحذف من Supabase.'); });
+          else if (cloud && t._uid) cloud.db.doc('results/' + t._uid + '/techs/' + t._doc).delete().catch(function () { showToast('تعذّر الحذف من السجل المشترك.'); });
           delete state.techs[id]; if (state.current === id) state.current = null; save(); renderSupervisor();
         });
       };
@@ -938,6 +1091,8 @@
       });
     };
     document.getElementById('sup-out').onclick = function () { supUnlocked = false; render(); };
+    var rr = document.getElementById('reload-remote');
+    if (rr) rr.onclick = function () { loadAllThen(renderSupervisor); };
     document.getElementById('inv-go').onclick = function () {
       var ph = normPhone(document.getElementById('inv-phone').value), nm = document.getElementById('inv-name').value.trim();
       var err = document.getElementById('inv-err'), out = document.getElementById('inv-out');
@@ -990,6 +1145,11 @@
       if (bad) { document.getElementById('g-err').textContent = 'أدخل درجة صحيحة بين ٠ و ١٠ لكل سؤال.'; return; }
       att.openScores = sc; att.gradedAt = Date.now();
       applyResult(t, code, att); save();
+      if (t._remote) {
+        remoteGrade(t, code, ai, att).then(function () { renderResult(tid, code, ai, true); },
+          function () { showToast('تعذّر حفظ التقييم في Supabase. حاول مرة أخرى.'); });
+        return;
+      }
       renderResult(tid, code, ai, true);
     };
   }
