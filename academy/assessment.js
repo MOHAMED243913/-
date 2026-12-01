@@ -191,10 +191,77 @@
     });
   }
   function sqlStr(v) { var tag = '$q' + Math.random().toString(36).slice(2, 8) + '$'; return tag + String(v) + tag; }
+  /* ---------- صفحة المشرف المستقلة (تسجيل دخول Supabase) ---------- */
+  var SUP_MODE = window.SABRA_MODE === 'supervisor';
+  var SES_KEY = 'sabraTek.sup.session';
+  var supSession = null;
+  if (SUP_MODE) { try { supSession = JSON.parse(localStorage.getItem(SES_KEY)); } catch (e) { supSession = null; } }
+  function setSession(j) {
+    supSession = j ? { access_token: j.access_token, refresh_token: j.refresh_token, expires_at: Date.now() + (j.expires_in || 3600) * 1000 } : null;
+    try { if (supSession) localStorage.setItem(SES_KEY, JSON.stringify(supSession)); else localStorage.removeItem(SES_KEY); } catch (e) { /* ignore */ }
+  }
+  function authToken(grant, body) {
+    return fetch(SB_URL + '/auth/v1/token?grant_type=' + grant, {
+      method: 'POST', headers: { 'apikey': SB_KEY, 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+    }).then(function (r) { return r.json().then(function (j) { if (!r.ok) throw { code: 'auth', message: j.error_description || j.msg || j.error || r.status }; return j; }); });
+  }
+  function freshToken() {
+    if (!supSession) return Promise.reject({ code: 'no_session' });
+    if (supSession.expires_at - Date.now() > 60000) return Promise.resolve(supSession.access_token);
+    return authToken('refresh_token', { refresh_token: supSession.refresh_token }).then(function (j) { setSession(j); return j.access_token; },
+      function (e) { setSession(null); throw { code: 'no_session' }; });
+  }
+  function supRpc(fn, body) {
+    return freshToken().then(function (tok) {
+      return fetch(SB_URL + '/rest/v1/rpc/' + fn, {
+        method: 'POST', headers: { 'apikey': SB_KEY, 'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/json' }, body: JSON.stringify(body || {})
+      });
+    }).then(function (r) {
+      if (r.status === 401) { setSession(null); throw { code: 'no_session' }; }
+      if (r.status === 403 || r.status === 400) return r.json().then(function (j) { throw { code: /not authorized/.test(j.message || '') ? 'not_owner' : 'error', message: j.message }; });
+      if (!r.ok) throw { code: 'http_' + r.status };
+      return r.status === 204 ? null : r.json();
+    });
+  }
+  function renderSupLogin(msg) {
+    setTop();
+    app.innerHTML = '<div class="card login"><div class="hero"><div class="icon">🔐</div><h1>دخول المشرف الفني</h1>' +
+      '<p class="muted">سجّل الدخول بحساب المالك في نظام Sabra Tek AI (نفس البريد وكلمة المرور).</p></div>' +
+      '<form id="sup-login"><div class="field"><label for="s-email">البريد الإلكتروني</label><input id="s-email" type="email" autocomplete="username" dir="ltr" required></div>' +
+      '<div class="field"><label for="s-pass">كلمة المرور</label><input id="s-pass" type="password" autocomplete="current-password" dir="ltr" required></div>' +
+      '<div class="error" id="s-err">' + esc(msg || '') + '</div>' +
+      '<button class="btn btn-primary" style="width:100%" id="s-go">دخول</button></form>' +
+      '<ul class="rules"><li>هذه الصفحة خاصة بالمشرف ولا تُرسل للفنيين.</li><li>لا تُفتح البيانات إلا لحساب يحمل صلاحية «المالك» في قاعدة البيانات.</li>' +
+      '<li>لاستعادة كلمة المرور استخدم نظام Sabra Tek AI نفسه.</li></ul></div>';
+    document.getElementById('sup-login').addEventListener('submit', function (e) {
+      e.preventDefault();
+      var btn = document.getElementById('s-go'), err = document.getElementById('s-err');
+      btn.disabled = true; err.textContent = '';
+      authToken('password', { email: document.getElementById('s-email').value.trim(), password: document.getElementById('s-pass').value })
+        .then(function (j) { setSession(j); supLoadThen(renderSupervisor); },
+          function (e2) { btn.disabled = false; err.textContent = 'تعذّر الدخول: تحقق من البريد وكلمة المرور.'; });
+    });
+  }
+  function supLoadThen(cb) {
+    app.innerHTML = '<div class="card" style="text-align:center"><div class="spinner"></div><p class="muted">جارٍ تحميل نتائج الفنيين...</p></div>';
+    remoteNote = '';
+    loadRemote().then(cb, function (e) {
+      if (e && e.code === 'no_session') return renderSupLogin('انتهت الجلسة، سجّل الدخول من جديد.');
+      if (e && e.code === 'not_owner') { setSession(null); return renderSupLogin('هذا الحساب لا يملك صلاحية المالك.'); }
+      remoteNote = 'تعذّر تحميل النتائج الآن (' + ((e && e.code) || 'خطأ') + '). تحقق من الاتصال ثم اضغط «تحديث».';
+      cb();
+    });
+  }
+
   function loadRemote() {
+    if (SUP_MODE) return supRpc('academy_admin_results').then(ingestRemote);
     return sbSql('select device_id, tech_key, name, emp, phone, level, attempt_no, attempt_date, started, score, mcq_pts, correct, wrong, decision, answers, open_answers, open_scores, ' +
       '(select count(*) from academy_actions a where a.device_id = r.device_id and a.tech_key = r.tech_key and a.level = r.level and a.kind = \'retake\' and a.attempt_no = r.attempt_no) as retakes ' +
-      'from academy_results r order by created_at asc limit 2000').then(function (rows) {
+      'from academy_results r order by created_at asc limit 2000').then(ingestRemote);
+  }
+  function ingestRemote(rows) {
+    rows = Array.isArray(rows) ? rows : [];
+    {
       Object.keys(state.techs).forEach(function (k) { if (state.techs[k]._remote) delete state.techs[k]; });
       rows.forEach(function (r) {
         if (!LEVELS[r.level]) return;
@@ -214,9 +281,10 @@
         ORDER.forEach(function (c) { if (t.levels[c]) t.levels[c].attempts = t.levels[c].attempts.filter(Boolean); });
       });
       return rows.length;
-    });
+    }
   }
   function remoteGrade(t, code, ai, att) {
+    if (SUP_MODE) return supRpc('academy_admin_grade', { p_device: t._device, p_tech: t._tkey, p_level: code, p_attempt: ai + 1, p_scores: att.openScores, p_score: att.score, p_decision: att.decision });
     var where = ' where device_id = ' + sqlStr(t._device) + '::uuid and tech_key = ' + sqlStr(t._tkey) + ' and level = ' + sqlStr(code) + ' and attempt_no = ' + (ai + 1);
     return sbSql('update academy_results set open_scores = ' + sqlStr(JSON.stringify(att.openScores)) + '::jsonb, score = ' + (+att.score) +
       ', decision = ' + sqlStr(att.decision) + where + '; insert into academy_actions (device_id, tech_key, level, kind, attempt_no, payload) values (' +
@@ -224,15 +292,18 @@
   }
   function remoteRetake(t, code) {
     var n = lvState(t, code).attempts.length;
+    if (SUP_MODE) return supRpc('academy_admin_retake', { p_device: t._device, p_tech: t._tkey, p_level: code, p_attempt: n });
     return sbSql('insert into academy_actions (device_id, tech_key, level, kind, attempt_no) values (' + sqlStr(t._device) + '::uuid, ' +
       sqlStr(t._tkey) + ', ' + sqlStr(code) + ', \'retake\', ' + n + ') returning id');
   }
   function remoteDelete(t) {
+    if (SUP_MODE) return supRpc('academy_admin_delete', { p_device: t._device, p_tech: t._tkey });
     return sbSql('delete from academy_actions where device_id = ' + sqlStr(t._device) + '::uuid and tech_key = ' + sqlStr(t._tkey) +
       '; delete from academy_results where device_id = ' + sqlStr(t._device) + '::uuid and tech_key = ' + sqlStr(t._tkey) + ' returning id');
   }
 
   function boot() {
+    if (SUP_MODE) { state.techs = {}; state.current = null; if (supSession) supLoadThen(renderSupervisor); else renderSupLogin(); return; }
     if (!window.claude || typeof window.claude.use !== 'function') { render(); syncPublic(); return; }
     app.innerHTML = '<div class="card" style="text-align:center"><div class="spinner"></div><p class="muted">جارٍ تحميل السجلات...</p></div>';
     Promise.all([window.claude.use('db'), window.claude.use('user')]).then(function (r) {
@@ -398,6 +469,12 @@
 
   /* ---------- التنقل ---------- */
   function setTop() {
+    if (SUP_MODE) {
+      document.getElementById('btn-home').classList.add('hidden');
+      document.getElementById('btn-supervisor').classList.toggle('hidden', !supSession);
+      document.getElementById('btn-logout').classList.toggle('hidden', !supSession);
+      return;
+    }
     var t = curTech();
     document.getElementById('btn-logout').classList.toggle('hidden', !t);
     document.getElementById('btn-home').classList.toggle('hidden', !t);
@@ -405,11 +482,13 @@
     document.getElementById('btn-supervisor').classList.toggle('hidden', inClaude ? (!!cloud && !cloud.isOwner) : location.hash !== '#supervisor');
   }
   document.getElementById('btn-logout').onclick = function () {
+    if (SUP_MODE) { setSession(null); state.techs = {}; renderSupLogin(); return; }
     state.current = null; save(); render();
   };
   document.getElementById('btn-home').onclick = function () { render(); };
   window.addEventListener('hashchange', setTop);
   document.getElementById('btn-supervisor').onclick = function () {
+    if (SUP_MODE) return supLoadThen(renderSupervisor);
     if (cloud) {
       if (!cloud.isOwner) { showToast('لوحة المشرف خاصة بالمهندس محمد شعبان فقط.'); return; }
       return loadAllThen(renderSupervisor);
@@ -432,6 +511,7 @@
   var remoteNote = '';
 
   function render() {
+    if (SUP_MODE) { if (supSession) return renderSupervisor(); return renderSupLogin(); }
     setTop();
     window.scrollTo(0, 0);
     var t = curTech();
@@ -978,7 +1058,7 @@
   }
 
   function renderSupervisor() {
-    document.getElementById('btn-home').classList.remove('hidden');
+    if (SUP_MODE) setTop(); else document.getElementById('btn-home').classList.remove('hidden');
     var ids = Object.keys(state.techs).sort(function (a, b) { return state.techs[b].created - state.techs[a].created; });
     var rows = ids.map(function (id) {
       var t = state.techs[id];
@@ -1001,16 +1081,16 @@
       return '<tr><td><b>' + esc(t.name) + '</b>' + (t._remote ? ' <span class="mini" style="background:#e3f3fc;color:var(--primary)">رابط عام</span>' : '') + '<div class="muted">' + esc(t.emp || '') + (t.phone ? '<br><span dir="ltr">+' + esc(t.phone) + '</span>' : '') + '</div></td><td>' + cells + '</td><td>' + acts + '</td></tr>';
     }).join('');
     app.innerHTML =
-      '<div class="card"><div class="dash-head"><div><h1>لوحة المشرف الفني</h1><p class="muted">' + (cloud ? 'سجلات جميع الفنيين في السجل المشترك،' : 'سجلات الفنيين المحفوظة على هذا الجهاز،') + ' تقييم الأسئلة المفتوحة، والسماح بإعادة الاختبار بعد إعادة التدريب.</p></div>' +
+      '<div class="card"><div class="dash-head"><div><h1>لوحة المشرف الفني</h1><p class="muted">' + (SUP_MODE ? 'نتائج جميع الفنيين من رابط الاختبار العام،' : cloud ? 'سجلات جميع الفنيين في السجل المشترك،' : 'سجلات الفنيين المحفوظة على هذا الجهاز،') + ' تقييم الأسئلة المفتوحة، والسماح بإعادة الاختبار بعد إعادة التدريب.</p></div>' +
       '<div class="actions" style="margin-top:0"><button class="btn btn-ghost btn-sm" id="exp">تصدير نسخة احتياطية</button>' +
       '<label class="btn btn-ghost btn-sm">استيراد نسخة<input type="file" id="imp" accept=".json" hidden></label>' +
-      (cloud ? '' : '<button class="btn btn-ghost btn-sm" id="chpin">تغيير الرمز السري</button>') +
+      (cloud || SUP_MODE ? '' : '<button class="btn btn-ghost btn-sm" id="chpin">تغيير الرمز السري</button>') +
       '<button class="btn btn-ghost btn-sm" id="sup-out">خروج المشرف</button></div></div>' +
-      (!cloud && state.pin === DEFAULT_SUPERVISOR_PIN ? '<p class="error">تنبيه: الرمز السري ما زال الافتراضي (١٢٣٤). غيّره الآن.</p>' : '') +
+      (!cloud && !SUP_MODE && state.pin === DEFAULT_SUPERVISOR_PIN ? '<p class="error">تنبيه: الرمز السري ما زال الافتراضي (١٢٣٤). غيّره الآن.</p>' : '') +
       (remoteNote ? '<div class="banner">' + esc(remoteNote) + '</div>' : '') +
-      (cloud ? '<div class="actions" style="margin:0 0 12px"><button class="btn btn-primary btn-sm" id="reload-remote">تحديث نتائج الفنيين</button></div>' : '') +
+      (cloud || SUP_MODE ? '<div class="actions" style="margin:0 0 12px"><button class="btn btn-primary btn-sm" id="reload-remote">تحديث نتائج الفنيين</button></div>' : '') +
       '<div class="invite"><h3>إرسال رابط الاختبار لفني عبر واتساب</h3>' +
-      '<p class="muted">يُرسل رابط صفحة الاختبار العامة فقط (بدون رابط Claude وبدون لوحة المشرف). الفني لا يحتاج حساباً، ويرسل لك نتيجته PDF عبر واتساب.</p>' +
+      '<p class="muted">يُرسل رابط صفحة الاختبار العامة فقط (بدون رابط Claude وبدون لوحة المشرف). الفني لا يحتاج حساباً، وتصلك نتيجته هنا تلقائياً مع نسخة PDF عبر واتساب.</p>' +
       '<div class="invite-grid"><div class="field"><label for="inv-name">اسم الفني</label><input id="inv-name" placeholder="اختياري"></div>' +
       '<div class="field"><label for="inv-phone">جوال الفني (واتساب) *</label><input id="inv-phone" inputmode="tel" placeholder="05xxxxxxxx"></div></div>' +
       '<div class="error" id="inv-err"></div><div id="inv-out"></div>' +
@@ -1080,7 +1160,7 @@
       };
       r.readAsText(f);
     };
-    if (!cloud) document.getElementById('chpin').onclick = function () {
+    if (!cloud && !SUP_MODE) document.getElementById('chpin').onclick = function () {
       modal('<h3>تغيير الرمز السري</h3><div class="field" style="margin-top:12px"><label>الرمز الجديد (٤ أرقام على الأقل)</label><input type="password" id="np"></div>' +
         '<div class="error" id="np-err"></div><button class="btn btn-primary" data-ok>حفظ</button>', function (m, close) {
         m.querySelector('[data-ok]').onclick = function () {
@@ -1090,9 +1170,9 @@
         };
       });
     };
-    document.getElementById('sup-out').onclick = function () { supUnlocked = false; render(); };
+    document.getElementById('sup-out').onclick = function () { if (SUP_MODE) { setSession(null); state.techs = {}; return renderSupLogin(); } supUnlocked = false; render(); };
     var rr = document.getElementById('reload-remote');
-    if (rr) rr.onclick = function () { loadAllThen(renderSupervisor); };
+    if (rr) rr.onclick = function () { if (SUP_MODE) supLoadThen(renderSupervisor); else loadAllThen(renderSupervisor); };
     document.getElementById('inv-go').onclick = function () {
       var ph = normPhone(document.getElementById('inv-phone').value), nm = document.getElementById('inv-name').value.trim();
       var err = document.getElementById('inv-err'), out = document.getElementById('inv-out');
