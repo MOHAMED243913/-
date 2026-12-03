@@ -130,7 +130,8 @@
       device_id: deviceId(), tech_key: techKeyOf(t), name: t.name, emp: t.emp || '', phone: t.phone || '',
       level: code, attempt_no: ai + 1, attempt_date: att.date, started: att.started || '',
       score: att.score == null ? '' : att.score, mcq_pts: att.mcqPts, correct: att.correct, wrong: att.wrong,
-      decision: att.decision, answers: att.answers, open_answers: att.open || {}
+      decision: att.decision, answers: att.answers, open_answers: att.open || {},
+      limit_min: att.limitMin || '', timed_out: !!att.timedOut
     } }).then(function () { att.synced = true; save(); });
   }
   function syncPublic() {
@@ -255,7 +256,7 @@
 
   function loadRemote() {
     if (SUP_MODE) return supRpc('academy_admin_results').then(ingestRemote);
-    return sbSql('select device_id, tech_key, name, emp, phone, level, attempt_no, attempt_date, started, score, mcq_pts, correct, wrong, decision, answers, open_answers, open_scores, ' +
+    return sbSql('select device_id, tech_key, name, emp, phone, level, attempt_no, attempt_date, started, score, mcq_pts, correct, wrong, decision, answers, open_answers, open_scores, limit_min, timed_out, ' +
       '(select count(*) from academy_actions a where a.device_id = r.device_id and a.tech_key = r.tech_key and a.level = r.level and a.kind = \'retake\' and a.attempt_no = r.attempt_no) as retakes ' +
       'from academy_results r order by created_at asc limit 2000').then(ingestRemote);
   }
@@ -271,7 +272,8 @@
         var s = lvState(t, r.level);
         s.attempts[r.attempt_no - 1] = {
           date: +r.attempt_date, started: r.started ? +r.started : null, answers: r.answers || {}, open: r.open_answers || {},
-          openScores: r.open_scores || null, score: r.score == null ? null : +r.score, mcqPts: +r.mcq_pts, correct: +r.correct, wrong: +r.wrong, decision: r.decision
+          openScores: r.open_scores || null, score: r.score == null ? null : +r.score, mcqPts: +r.mcq_pts, correct: +r.correct, wrong: +r.wrong, decision: r.decision,
+          limitMin: r.limit_min ? +r.limit_min : null, timedOut: !!r.timed_out
         };
         s.status = { excellent: 'passed', pass: 'passed', conditional: 'conditional', fail: 'failed', pending: 'pending' }[r.decision];
         s.retakeAllowed = +r.retakes > 0 && s.attempts.length === r.attempt_no;
@@ -516,6 +518,7 @@
     window.scrollTo(0, 0);
     var t = curTech();
     if (!t) return renderLogin();
+    if (t.draft && Date.now() >= deadlineOf(t.draft)) { submitExam(true); return; }
     if (t.draft) return renderExam();
     renderDashboard();
   }
@@ -574,7 +577,7 @@
     }[st];
     var body = '<div class="lvl-meta">التخصص: <b>' + esc(L.spec) + '</b> · الخبرة: <b>' + esc(L.exp) + '</b></div>' +
       '<div class="lvl-meta">المسمى عند الاجتياز: <b>' + esc(L.title) + '</b></div>' +
-      '<div class="lvl-meta">درجة النجاح: <b>' + ar(L.pass) + '٪</b> · عدد الأسئلة: <b>٥٠</b></div>';
+      '<div class="lvl-meta">درجة النجاح: <b>' + ar(L.pass) + '٪</b> · عدد الأسئلة: <b>٥٠</b> · الزمن: <b>' + ar(limitMin(code)) + ' دقيقة</b></div>';
     if (last && last.score != null) body += '<div class="lvl-meta">آخر نتيجة: <b>' + fmtNum(last.score) + ' / ١٠٠</b> (' + today(last.date) + ')</div>';
     var btn = '';
     if (st === 'open') btn = '<button class="btn btn-primary btn-sm" data-start="' + code + '">' + (s.attempts.length ? 'إعادة الاختبار' : 'ابدأ الاختبار') + '</button>';
@@ -604,7 +607,8 @@
       b.onclick = function () {
         var code = b.getAttribute('data-start'), L = LEVELS[code];
         confirmBox('بدء اختبار ' + esc(L.short), esc(L.name) + ' — ٥٠ سؤالاً، درجة النجاح ' + ar(L.pass) +
-          '٪. لن تظهر الإجابات الصحيحة إلا بعد التسليم. تُحفظ إجاباتك تلقائياً إذا أُغلقت الصفحة.', 'ابدأ الآن', function () { startExam(code); });
+          '٪.<br><b>زمن الاختبار: ' + ar(limitMin(code)) + ' دقيقة</b> يبدأ عدّه فور الضغط على «ابدأ الآن»، ولا يتوقف عند إغلاق الصفحة. ' +
+          'عند انتهاء الوقت يُسلَّم الاختبار تلقائياً، والأسئلة غير المُجاب عنها تُحسب خاطئة.', 'ابدأ الآن', function () { startExam(code); });
       };
     });
     app.querySelectorAll('[data-view]').forEach(function (b) {
@@ -616,14 +620,58 @@
   }
 
   /* ---------- الاختبار ---------- */
+  /* ---------- زمن الاختبار ---------- */
+  var TIME_LIMITS = { M1: 60, C1: 60, M2: 60, C2: 60, M3: 75, C3: 75, L4: 90, L5: 120 };   // بالدقائق
+  function limitMin(code) { return (state.settings && state.settings.limits && state.settings.limits[code]) || TIME_LIMITS[code] || 60; }
+  function fmtClock(ms) {
+    var sec = Math.max(0, Math.ceil(ms / 1000)), h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), x = sec % 60;
+    return ar((h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(x).padStart(2, '0'));
+  }
+  var examTimer = null, warned = {};
+  function deadlineOf(d) { return d.started + (d.limit || limitMin(d.code)) * 60000; }
+  function stopTimer() { if (examTimer) { clearInterval(examTimer); examTimer = null; } }
+  function startTimer() {
+    stopTimer(); warned = {};
+    examTimer = setInterval(tickTimer, 1000);
+    tickTimer();
+  }
+  function tickTimer() {
+    var t = curTech(), d = t && t.draft;
+    if (!d) { stopTimer(); return; }
+    var left = deadlineOf(d) - Date.now();
+    var el = document.getElementById('timer');
+    if (el) {
+      el.querySelector('b').textContent = fmtClock(left);
+      el.classList.toggle('warn', left <= 5 * 60000 && left > 60000);
+      el.classList.toggle('danger', left <= 60000);
+    }
+    [[5, 'متبقٍ ٥ دقائق على انتهاء وقت الاختبار.'], [1, 'متبقٍ دقيقة واحدة! سيُسلَّم الاختبار تلقائياً عند انتهاء الوقت.']].forEach(function (w) {
+      if (left <= w[0] * 60000 && left > (w[0] * 60000 - 2000) && !warned[w[0]]) { warned[w[0]] = true; flash(w[1]); }
+    });
+    if (left <= 0) {
+      stopTimer();
+      document.getElementById('modal-root').innerHTML = '';
+      submitExam(true);
+    }
+  }
+  function flash(msg) {
+    var f = document.createElement('div');
+    f.className = 'flash'; f.textContent = msg;
+    document.body.appendChild(f);
+    setTimeout(function () { f.remove(); }, 6000);
+  }
+
   function startExam(code) {
     var t = curTech(), s = lvState(t, code);
     if (levelStatus(t, code) !== 'open') { render(); return; }
     s.retakeAllowed = false;
-    t.draft = { code: code, answers: {}, open: {}, idx: 0, started: Date.now() };
+    t.draft = { code: code, answers: {}, open: {}, idx: 0, started: Date.now(), limit: limitMin(code) };
     save(); render();
   }
 
+  function unansweredCount(code, att) {
+    return LEVELS[code].questions.filter(function (q) { return !q.open && att.answers[q.n] == null; }).length;
+  }
   function isAnswered(d, q) {
     return q.open ? !!(d.open[q.n] && d.open[q.n].trim()) : d.answers[q.n] != null;
   }
@@ -760,7 +808,8 @@
       '<div class="card">' +
       '<div class="exam-head"><div><h2>' + esc(L.name) + ' <span class="code">' + esc(L.short) + '</span></h2>' +
       '<div class="muted">' + esc(t.name) + '</div></div>' +
-      '<div class="muted">تمت الإجابة: <b>' + ar(answered) + '</b> من ' + ar(qs.length) + '</div></div>' +
+      '<div class="exam-meta"><div class="timer" id="timer" aria-live="off">⏱ الوقت المتبقي: <b>' + fmtClock(deadlineOf(d) - Date.now()) + '</b></div>' +
+      '<div class="muted">تمت الإجابة: <b>' + ar(answered) + '</b> من ' + ar(qs.length) + '</div></div></div>' +
       '<div class="progress"><span style="width:' + (answered / qs.length * 100) + '%"></span></div>' +
       '<div class="section-name">' + esc(q.s) + '</div>' +
       '<div class="q-num">السؤال ' + ar(q.n) + ' من ' + ar(qs.length) + '</div>' +
@@ -776,6 +825,7 @@
       '</div>';
 
     bindSpeakBar(q);
+    if (!examTimer) startTimer(); else tickTimer();
     var go = function (i) { d.idx = Math.max(0, Math.min(qs.length - 1, i)); save(); if (!speechPref.auto) stopSpeech(); renderExam(); window.scrollTo(0, 0); };
     app.querySelectorAll('[data-opt]').forEach(function (b) {
       b.onclick = function () {
@@ -802,7 +852,7 @@
     document.getElementById('finish2').onclick = fin;
     document.getElementById('abort').onclick = function () {
       confirmBox('إلغاء الاختبار', 'سيتم حذف جميع إجاباتك في هذا الاختبار ويمكنك البدء من جديد لاحقاً. متأكد؟', 'نعم، إلغاء', function () {
-        stopSpeech(); delete t.draft; save(); render();
+        stopSpeech(); stopTimer(); delete t.draft; save(); render();
       });
     };
   }
@@ -837,10 +887,14 @@
     s.status = dcs.passed ? 'passed' : (dcs.key === 'conditional' ? 'conditional' : 'failed');
   }
 
-  function submitExam() {
-    stopSpeech();
-    var t = curTech(), d = t.draft, s = lvState(t, d.code);
-    var att = { date: Date.now(), started: d.started, answers: d.answers, open: d.open, openScores: null };
+  function submitExam(timedOut) {
+    stopSpeech(); stopTimer();
+    var t = curTech(), d = t && t.draft;
+    if (!d) return;
+    var s = lvState(t, d.code);
+    var limit = d.limit || limitMin(d.code);
+    var att = { date: timedOut === true ? Math.min(Date.now(), deadlineOf(d)) : Date.now(), started: d.started, answers: d.answers, open: d.open,
+      openScores: null, limitMin: limit, timedOut: timedOut === true };
     s.attempts.push(att);
     applyResult(t, d.code, att);
     delete t.draft; save();
@@ -869,7 +923,7 @@
         return;
       }
       var ans = att.answers[q.n], ok = +key[q.n - 1], right = ans === ok;
-      out += '<div class="review-q"><div class="q-num">السؤال ' + ar(q.n) + ' <span class="q-flag ' + (right ? 'ok">صحيحة ✔' : 'no">خاطئة ✘') +
+      out += '<div class="review-q"><div class="q-num">السؤال ' + ar(q.n) + ' <span class="q-flag ' + (right ? 'ok">صحيحة ✔' : ans == null ? 'no">لم يُجب (انتهى الوقت)' : 'no">خاطئة ✘') +
         '</span></div><div class="q-text">' + esc(q.q) + '</div>' +
         q.o.map(function (o, i) {
           var cls = '', tag = '';
@@ -910,7 +964,9 @@
       '<div class="decision ' + dcs.cls + '">' + esc(dcs.label) + '</div>' +
       '<div class="stats"><div class="stat">درجة النجاح: <b>' + ar(L.pass) + '٪</b></div>' +
       '<div class="stat">صحيحة: <b>' + ar(att.correct) + '</b></div><div class="stat">خاطئة: <b>' + ar(att.wrong) + '</b></div>' +
-      '<div class="stat">المحاولة: <b>' + ar(ai + 1) + '</b></div></div>' +
+      '<div class="stat">المحاولة: <b>' + ar(ai + 1) + '</b></div>' +
+      (att.started ? '<div class="stat">الوقت المستغرق: <b>' + fmtClock(att.date - att.started) + '</b>' + (att.limitMin ? ' من ' + ar(att.limitMin) + ' د' : '') + '</div>' : '') + '</div>' +
+      (att.timedOut ? '<div class="banner" style="margin-top:10px">انتهى وقت الاختبار وسُلّم تلقائياً. الأسئلة غير المُجاب عنها (' + ar(unansweredCount(code, att)) + ') حُسبت خاطئة.</div>' : '') +
       '<p class="muted" style="margin-top:10px">' + esc(nextMsg) + '</p></div></div>' +
       '<div class="actions"><button class="btn btn-primary" id="pdf">⬇ تصدير PDF (الاختبار مع النتيجة)</button>' +
       '<button class="btn btn-wa" id="wa-send">' + WA_ICON + '<span>إرسال النتيجة واتساب</span></button>' +
@@ -1007,7 +1063,7 @@
       }
       var ans = att.answers[q.n], ok = +key[q.n - 1];
       cur.items.push({
-        q: ar(q.n) + '. ' + q.q + (ans === ok ? '  ✔' : '  ✘'),
+        q: ar(q.n) + '. ' + q.q + (ans === ok ? '  ✔' : ans == null ? '  — لم يُجب' : '  ✘'),
         opts: q.o.map(function (o, i) {
           return { t: LETTERS[i] + ') ' + o, cls: i === ok ? 'correct' : (i === ans ? 'wrong' : ''),
             tag: i === ok ? (ans === ok ? 'إجابة الفني (صحيحة)' : 'الإجابة الصحيحة') : (i === ans ? 'إجابة الفني (خاطئة)' : '') };
@@ -1028,10 +1084,11 @@
         ['الدرجة', att.score == null ? fmtNum(att.mcqPts) + ' / ٨٠' : fmtNum(att.score) + ' / ١٠٠'],
         ['درجة النجاح', ar(L.pass) + '٪'],
         ['صحيحة / خاطئة', ar(att.correct) + ' / ' + ar(att.wrong)],
+
         ['قرار الاعتماد', dcs.label, dColor[0], dColor[1]]
       ],
       decisionSub: good ? 'المسمى: ' + L.title : '',
-      legend: 'الأخضر: الإجابة الصحيحة · البرتقالي: إجابة الفني الخاطئة',
+      legend: 'الأخضر: الإجابة الصحيحة · البرتقالي: إجابة الفني الخاطئة' + (att.timedOut ? ' · انتهى الوقت وسُلّم الاختبار تلقائياً، وغير المُجاب حُسب خاطئاً' : ''),
       sections: sections,
       note: 'معايير القرار: ٩٠–١٠٠ معتمد بامتياز / درجة النجاح فأعلى: معتمد / أقل من درجة النجاح بعشر درجات: معتمد مع توصية تدريبية إلزامية / دون ذلك: غير معتمد ويعاد الاختبار بنموذج مختلف بعد إعادة التدريب. الاختبار النظري شرط لدخول التقييم العملي (وزن لا يقل عن ٤٠٪ من القرار النهائي)، ولا يُمنح الاعتماد النهائي إلا باجتياز الاختبارين معاً وتوقيع المشرف الفني. جميع الضغوط بوحدة PSI.',
       signs: ['توقيع الفني', 'توقيع المشرف الفني', 'اعتماد الإدارة — م. محمد شعبان'],
