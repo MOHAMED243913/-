@@ -251,9 +251,33 @@
       '<p class="muted">اكتب بريد حساب المالك، وسيصلك رابط لتعيين كلمة مرور جديدة.</p></div>' +
       '<form id="f-forgot"><div class="field"><label for="r-email">البريد الإلكتروني</label><input id="r-email" type="email" dir="ltr" autocomplete="username" required></div>' +
       '<div class="error" id="r-msg"></div><button class="btn btn-primary" style="width:100%" id="r-go">إرسال رابط الاستعادة</button></form>' +
+      '<div class="invite" style="margin-top:16px"><h3>لديك رابط الاستعادة من البريد؟</h3>' +
+      '<p class="muted">في رسالة البريد اضغط مطوّلاً على زر الاستعادة واختر «نسخ عنوان الرابط»، أو إن فتحته وظهرت صفحة خطأ (localhost) فانسخ عنوان تلك الصفحة، ثم الصقه هنا.</p>' +
+      '<form id="f-paste"><div class="field"><label for="r-link">الرابط</label><input id="r-link" dir="ltr" placeholder="https://..." autocomplete="off"></div>' +
+      '<div class="error" id="p-msg"></div><button class="btn btn-accent" style="width:100%" id="p-go">متابعة لتعيين كلمة المرور</button></form></div>' +
       '<p style="text-align:center;margin-top:12px"><button class="btn btn-ghost btn-sm" id="r-back">رجوع لتسجيل الدخول</button></p>' +
       '<ul class="rules"><li>افتح الرسالة من نفس الجهاز والمتصفح، واضغط الرابط خلال ساعة.</li><li>إن لم تصل الرسالة خلال دقائق، افحص مجلد «الرسائل غير المرغوب فيها». يُسمح بعدد محدود من الرسائل كل ساعة.</li></ul></div>';
     document.getElementById('r-back').onclick = function () { renderSupLogin(); };
+    document.getElementById('f-paste').addEventListener('submit', function (e) {
+      e.preventDefault();
+      var raw = document.getElementById('r-link').value.trim(), msg = document.getElementById('p-msg'), btn = document.getElementById('p-go');
+      var q = parseLinkParams(raw);
+      msg.textContent = '';
+      if (q.access_token) return renderNewPassword(q);
+      if (q.token && (q.type === 'recovery' || !q.type)) {
+        btn.disabled = true;
+        fetch(SB_URL + '/auth/v1/verify', {
+          method: 'POST', headers: { 'apikey': SB_KEY, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ type: 'recovery', token_hash: q.token })
+        }).then(function (r) { return r.json().then(function (j) { if (!r.ok || !j.access_token) throw j; return j; }); })
+          .then(function (j) { renderNewPassword(j); }, function () {
+            btn.disabled = false;
+            msg.textContent = 'الرابط مستخدم أو منتهي الصلاحية. إن كنت ضغطته من البريد فانسخ عنوان صفحة الخطأ التي ظهرت والصقه، أو اطلب رابطاً جديداً.';
+          });
+        return;
+      }
+      msg.textContent = 'لم أجد بيانات الاستعادة في هذا الرابط. تأكد أنك نسخته كاملاً.';
+    });
     document.getElementById('f-forgot').addEventListener('submit', function (e) {
       e.preventDefault();
       var btn = document.getElementById('r-go'), msg = document.getElementById('r-msg');
@@ -268,6 +292,13 @@
         msg.textContent = 'إن كان البريد مسجلاً فقد أُرسل رابط الاستعادة. افتح بريدك واضغط الرابط.';
       }, function () { btn.disabled = false; msg.textContent = 'تعذّر الاتصال. تحقق من الإنترنت وحاول مرة أخرى.'; });
     });
+  }
+  function parseLinkParams(raw) {
+    var q = {};
+    String(raw || '').replace(/^[^?#]*/, '').replace(/^[?#]/, '').split(/[?#&]/).forEach(function (kv) {
+      var i = kv.indexOf('='); if (i > 0) { try { q[decodeURIComponent(kv.slice(0, i))] = decodeURIComponent(kv.slice(i + 1).replace(/\+/g, ' ')); } catch (e) { /* ignore */ } }
+    });
+    return q;
   }
   function readRecoveryHash() {
     var h = location.hash.replace(/^#/, ''), q = {};
