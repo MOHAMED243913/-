@@ -232,8 +232,10 @@
       '<div class="field"><label for="s-pass">كلمة المرور</label><input id="s-pass" type="password" autocomplete="current-password" dir="ltr" required></div>' +
       '<div class="error" id="s-err">' + esc(msg || '') + '</div>' +
       '<button class="btn btn-primary" style="width:100%" id="s-go">دخول</button></form>' +
+      '<p style="text-align:center;margin-top:12px"><button class="btn btn-ghost btn-sm" id="s-forgot">نسيت كلمة المرور؟</button></p>' +
       '<ul class="rules"><li>هذه الصفحة خاصة بالمشرف ولا تُرسل للفنيين.</li><li>لا تُفتح البيانات إلا لحساب يحمل صلاحية «المالك» في قاعدة البيانات.</li>' +
-      '<li>لاستعادة كلمة المرور استخدم نظام Sabra Tek AI نفسه.</li></ul></div>';
+      '<li>كلمة المرور نفسها مستخدمة في نظام Sabra Tek AI؛ تغييرها هنا يغيّرها هناك أيضاً.</li></ul></div>';
+    document.getElementById('s-forgot').onclick = renderForgot;
     document.getElementById('sup-login').addEventListener('submit', function (e) {
       e.preventDefault();
       var btn = document.getElementById('s-go'), err = document.getElementById('s-err');
@@ -243,6 +245,65 @@
           function (e2) { btn.disabled = false; err.textContent = 'تعذّر الدخول: تحقق من البريد وكلمة المرور.'; });
     });
   }
+  function supPageUrl() { return location.origin + location.pathname; }
+  function renderForgot() {
+    app.innerHTML = '<div class="card login"><div class="hero"><div class="icon">✉️</div><h1>استعادة كلمة المرور</h1>' +
+      '<p class="muted">اكتب بريد حساب المالك، وسيصلك رابط لتعيين كلمة مرور جديدة.</p></div>' +
+      '<form id="f-forgot"><div class="field"><label for="r-email">البريد الإلكتروني</label><input id="r-email" type="email" dir="ltr" autocomplete="username" required></div>' +
+      '<div class="error" id="r-msg"></div><button class="btn btn-primary" style="width:100%" id="r-go">إرسال رابط الاستعادة</button></form>' +
+      '<p style="text-align:center;margin-top:12px"><button class="btn btn-ghost btn-sm" id="r-back">رجوع لتسجيل الدخول</button></p>' +
+      '<ul class="rules"><li>افتح الرسالة من نفس الجهاز والمتصفح، واضغط الرابط خلال ساعة.</li><li>إن لم تصل الرسالة خلال دقائق، افحص مجلد «الرسائل غير المرغوب فيها». يُسمح بعدد محدود من الرسائل كل ساعة.</li></ul></div>';
+    document.getElementById('r-back').onclick = function () { renderSupLogin(); };
+    document.getElementById('f-forgot').addEventListener('submit', function (e) {
+      e.preventDefault();
+      var btn = document.getElementById('r-go'), msg = document.getElementById('r-msg');
+      btn.disabled = true; msg.textContent = '';
+      fetch(SB_URL + '/auth/v1/recover?redirect_to=' + encodeURIComponent(supPageUrl()), {
+        method: 'POST', headers: { 'apikey': SB_KEY, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: document.getElementById('r-email').value.trim() })
+      }).then(function (r) {
+        btn.disabled = false;
+        if (r.status === 429) { msg.textContent = 'تم إرسال رسائل كثيرة خلال وقت قصير. حاول بعد ساعة.'; return; }
+        msg.style.color = 'var(--ok)';
+        msg.textContent = 'إن كان البريد مسجلاً فقد أُرسل رابط الاستعادة. افتح بريدك واضغط الرابط.';
+      }, function () { btn.disabled = false; msg.textContent = 'تعذّر الاتصال. تحقق من الإنترنت وحاول مرة أخرى.'; });
+    });
+  }
+  function readRecoveryHash() {
+    var h = location.hash.replace(/^#/, ''), q = {};
+    h.split('&').forEach(function (kv) { var i = kv.indexOf('='); if (i > 0) q[decodeURIComponent(kv.slice(0, i))] = decodeURIComponent(kv.slice(i + 1)); });
+    return q;
+  }
+  function renderNewPassword(tok) {
+    app.innerHTML = '<div class="card login"><div class="hero"><div class="icon">🔑</div><h1>تعيين كلمة مرور جديدة</h1></div>' +
+      '<form id="f-newpw"><div class="field"><label for="n1">كلمة المرور الجديدة (٨ أحرف على الأقل)</label><input id="n1" type="password" dir="ltr" autocomplete="new-password" minlength="8" required></div>' +
+      '<div class="field"><label for="n2">تأكيد كلمة المرور</label><input id="n2" type="password" dir="ltr" autocomplete="new-password" minlength="8" required></div>' +
+      '<div class="error" id="n-msg"></div><button class="btn btn-primary" style="width:100%" id="n-go">حفظ كلمة المرور</button></form></div>';
+    document.getElementById('f-newpw').addEventListener('submit', function (e) {
+      e.preventDefault();
+      var a = document.getElementById('n1').value, b2 = document.getElementById('n2').value, msg = document.getElementById('n-msg'), btn = document.getElementById('n-go');
+      if (a.length < 8) { msg.textContent = 'كلمة المرور قصيرة.'; return; }
+      if (a !== b2) { msg.textContent = 'كلمتا المرور غير متطابقتين.'; return; }
+      btn.disabled = true;
+      fetch(SB_URL + '/auth/v1/user', {
+        method: 'PUT', headers: { 'apikey': SB_KEY, 'Authorization': 'Bearer ' + tok.access_token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: a })
+      }).then(function (r) {
+        return r.json().then(function (j) {
+          if (!r.ok) throw j;
+          setSession({ access_token: tok.access_token, refresh_token: tok.refresh_token, expires_in: +tok.expires_in || 3600 });
+          flash('تم تغيير كلمة المرور بنجاح.');
+          supLoadThen(renderSupervisor);
+        });
+      }).catch(function (j) {
+        btn.disabled = false;
+        var m = (j && (j.msg || j.message || j.error_description)) || '';
+        msg.textContent = /weak|short|characters/i.test(m) ? 'كلمة المرور ضعيفة؛ استخدم حروفاً وأرقاماً ورموزاً.' :
+          /same/i.test(m) ? 'كلمة المرور الجديدة مطابقة للقديمة؛ اختر كلمة مختلفة.' : 'انتهت صلاحية الرابط أو تعذّر الحفظ. اطلب رابط استعادة جديداً.';
+      });
+    });
+  }
+
   function supLoadThen(cb) {
     app.innerHTML = '<div class="card" style="text-align:center"><div class="spinner"></div><p class="muted">جارٍ تحميل نتائج الفنيين...</p></div>';
     remoteNote = '';
@@ -305,7 +366,20 @@
   }
 
   function boot() {
-    if (SUP_MODE) { state.techs = {}; state.current = null; if (supSession) supLoadThen(renderSupervisor); else renderSupLogin(); return; }
+    if (SUP_MODE) {
+      state.techs = {}; state.current = null;
+      var rh = readRecoveryHash();
+      if (rh.access_token && rh.type === 'recovery') {
+        history.replaceState(null, '', location.pathname + location.search);
+        return renderNewPassword(rh);
+      }
+      if (rh.error_description || rh.error) {
+        history.replaceState(null, '', location.pathname + location.search);
+        return renderSupLogin('رابط الاستعادة غير صالح أو انتهت صلاحيته. اطلب رابطاً جديداً.');
+      }
+      if (supSession) supLoadThen(renderSupervisor); else renderSupLogin();
+      return;
+    }
     if (!window.claude || typeof window.claude.use !== 'function') { render(); syncPublic(); return; }
     app.innerHTML = '<div class="card" style="text-align:center"><div class="spinner"></div><p class="muted">جارٍ تحميل السجلات...</p></div>';
     Promise.all([window.claude.use('db'), window.claude.use('user')]).then(function (r) {
