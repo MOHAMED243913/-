@@ -134,6 +134,27 @@
       limit_min: att.limitMin || '', timed_out: !!att.timedOut
     } }).then(function () { att.synced = true; save(); });
   }
+  /* تتبّع حالة الفني لحظياً (مسجّل / يختبر الآن / سلّم) */
+  var lastPing = 0, pingTimer = null;
+  function pingPresence(t, st) {
+    if (!isPublic() || !t) return;
+    var d = t.draft, lastLv = null;
+    if (!d) ORDER.forEach(function (c) { var s = t.levels[c]; if (s && s.attempts.length) { var a = s.attempts[s.attempts.length - 1]; if (!lastLv || a.date > lastLv.date) lastLv = { code: c, date: a.date }; } });
+    st = st || (d ? 'in_progress' : (lastLv ? 'submitted' : 'registered'));
+    var L = d ? LEVELS[d.code] : null;
+    var p = { device_id: deviceId(), tech_key: techKeyOf(t), name: t.name, emp: t.emp || '', phone: t.phone || '', state: st,
+      level: d ? d.code : (lastLv ? lastLv.code : ''), started: d ? d.started : '', limit_min: d ? (d.limit || limitMin(d.code)) : '',
+      answered: d ? L.questions.filter(function (q) { return isAnswered(d, q); }).length : '', total: d ? L.questions.length : '' };
+    lastPing = Date.now(); clearTimeout(pingTimer); pingTimer = null;
+    sbRpc('academy_ping', { p: p }).catch(function () { /* offline */ });
+  }
+  function pingSoon() {
+    if (!isPublic()) return;
+    var wait = 30000 - (Date.now() - lastPing);
+    if (wait <= 0) return pingPresence(curTech());
+    if (!pingTimer) pingTimer = setTimeout(function () { pingTimer = null; pingPresence(curTech()); }, wait);
+  }
+
   function syncPublic() {
     if (!isPublic()) return Promise.resolve();
     var jobs = [];
@@ -347,10 +368,32 @@
   }
 
   function loadRemote() {
-    if (SUP_MODE) return supRpc('academy_admin_results').then(ingestRemote);
+    if (SUP_MODE) return supRpc('academy_admin_results').then(ingestRemote).then(function () { return supRpc('academy_admin_presence'); }).then(ingestPresence);
     return sbSql('select device_id, tech_key, name, emp, phone, level, attempt_no, attempt_date, started, score, mcq_pts, correct, wrong, decision, answers, open_answers, open_scores, limit_min, timed_out, ' +
       '(select count(*) from academy_actions a where a.device_id = r.device_id and a.tech_key = r.tech_key and a.level = r.level and a.kind = \'retake\' and a.attempt_no = r.attempt_no) as retakes ' +
       'from academy_results r order by created_at asc limit 2000').then(ingestRemote);
+  }
+  function ingestPresence(rows) {
+    (Array.isArray(rows) ? rows : []).forEach(function (r) {
+      var key = 'pub|' + r.device_id + '|' + r.tech_key, t = state.techs[key];
+      if (!t) t = state.techs[key] = { name: r.name, emp: r.emp || '', phone: r.phone || '', created: Date.parse(r.first_seen) || Date.now(), levels: {}, _remote: true, _device: r.device_id, _tkey: r.tech_key };
+      else { if (r.phone && !t.phone) t.phone = r.phone; }
+      t._presence = r;
+    });
+  }
+  function presenceLine(t) {
+    var r = t._presence; if (!r) return '';
+    var seen = Date.parse(r.last_seen), ago = Math.max(0, Math.round((Date.now() - seen) / 60000));
+    var agoTxt = ago < 1 ? 'الآن' : ago < 60 ? 'قبل ' + ar(ago) + ' د' : ago < 1440 ? 'قبل ' + ar(Math.round(ago / 60)) + ' س' : 'قبل ' + ar(Math.round(ago / 1440)) + ' يوم';
+    var txt, color;
+    if (r.state === 'in_progress' && r.level && LEVELS[r.level]) {
+      var left = (+r.started) + (+r.limit_min || limitMin(r.level)) * 60000 - Date.now();
+      txt = '⏳ يختبر ' + LEVELS[r.level].short + ' — أجاب ' + ar(+r.answered || 0) + '/' + ar(+r.total || 50) +
+        (left > 0 ? ' — متبقٍ ' + ar(Math.ceil(left / 60000)) + ' د' : ' — انتهى وقته ولم يُسلّم؛ يُسلَّم تلقائياً عند فتحه الصفحة');
+      color = left > 0 ? 'background:#fff6e0;color:#8a5a00' : 'background:var(--warn-bg);color:var(--warn)';
+    } else if (r.state === 'registered') { txt = 'سجّل ولم يبدأ أي اختبار'; color = 'background:var(--g100);color:var(--g700)'; }
+    else { txt = 'آخر تسليم: ' + (r.level && LEVELS[r.level] ? LEVELS[r.level].short : ''); color = 'background:var(--ok-bg);color:var(--ok)'; }
+    return '<div class="presence" style="' + color + '">' + esc(txt) + '<span> · آخر نشاط ' + esc(agoTxt) + '</span></div>';
   }
   function ingestRemote(rows) {
     rows = Array.isArray(rows) ? rows : [];
@@ -411,7 +454,7 @@
       if (supSession) supLoadThen(renderSupervisor); else renderSupLogin();
       return;
     }
-    if (!window.claude || typeof window.claude.use !== 'function') { render(); syncPublic(); return; }
+    if (!window.claude || typeof window.claude.use !== 'function') { render(); syncPublic(); pingPresence(curTech()); return; }
     app.innerHTML = '<div class="card" style="text-align:center"><div class="spinner"></div><p class="muted">جارٍ تحميل السجلات...</p></div>';
     Promise.all([window.claude.use('db'), window.claude.use('user')]).then(function (r) {
       var db = r[0], user = r[1];
@@ -610,7 +653,9 @@
         return cloud.db.collection('results/' + d.id + '/techs').get().then(function (ts) { ingest(d.id, ts); });
       }));
     }).then(function () {
-      return loadRemote().catch(function (e) {
+      return loadRemote().then(function () {
+        return sbSql('select device_id, tech_key, name, emp, phone, state, level, started, limit_min, answered, total, first_seen, last_seen from academy_presence order by last_seen desc limit 2000').then(ingestPresence);
+      }).catch(function (e) {
         remoteNote = 'تعذّر جلب نتائج الرابط العام من Supabase' + (e && e.code ? ' (' + e.code + ')' : '') + '. تأكد أن موصل Supabase متصل بحسابك واسمح للصفحة باستخدامه.';
       });
     }).then(function () { cb(); }, function () { showToast('تعذّر تحميل السجلات المشتركة الآن. حاول بعد قليل.'); cb(); });
@@ -662,7 +707,7 @@
       }
       else if (emp) state.techs[id].emp = emp;
       if (phone) state.techs[id].phone = phone;
-      state.current = id; save(); render();
+      state.current = id; save(); render(); pingPresence(state.techs[id]);
     };
     document.getElementById('f-go').onclick = go;
     document.getElementById('f-name').addEventListener('keydown', function (e) { if (e.key === 'Enter') go(); });
@@ -771,7 +816,7 @@
     if (levelStatus(t, code) !== 'open') { render(); return; }
     s.retakeAllowed = false;
     t.draft = { code: code, answers: {}, open: {}, idx: 0, started: Date.now(), limit: limitMin(code) };
-    save(); render();
+    save(); render(); pingPresence(t, 'in_progress');
   }
 
   function unansweredCount(code, att) {
@@ -934,12 +979,12 @@
     var go = function (i) { d.idx = Math.max(0, Math.min(qs.length - 1, i)); save(); if (!speechPref.auto) stopSpeech(); renderExam(); window.scrollTo(0, 0); };
     app.querySelectorAll('[data-opt]').forEach(function (b) {
       b.onclick = function () {
-        d.answers[q.n] = +b.getAttribute('data-opt'); save();
+        d.answers[q.n] = +b.getAttribute('data-opt'); save(); pingSoon();
         if (!last) setTimeout(function () { go(d.idx + 1); }, 220); else renderExam();
       };
     });
     var ta = document.getElementById('open-ans');
-    if (ta) ta.addEventListener('input', function () { d.open[q.n] = ta.value; save(); });
+    if (ta) ta.addEventListener('input', function () { d.open[q.n] = ta.value; save(); pingSoon(); });
     document.getElementById('prev').onclick = function () { go(d.idx - 1); };
     var nx = document.getElementById('next'); if (nx) nx.onclick = function () { go(d.idx + 1); };
     app.querySelectorAll('[data-go]').forEach(function (b) { b.onclick = function () { go(+b.getAttribute('data-go')); }; });
@@ -1004,6 +1049,7 @@
     applyResult(t, d.code, att);
     delete t.draft; save();
     renderResult(state.current, d.code, s.attempts.length - 1);
+    pingPresence(t, 'submitted');
     if (isPublic()) pushAttempt(t, d.code, s.attempts.length - 1).then(function () {
       var el = document.getElementById('sync-note'); if (el) el.textContent = '✓ تم إرسال النتيجة إلى المشرف الفني تلقائياً.';
     }, function () {
@@ -1240,7 +1286,7 @@
       });
       if (t.phone) acts += waButton(waLink(t.phone, inviteText(t.name)), 'إرسال الرابط', 'btn-wa btn-sm') + ' ';
       acts += '<button class="btn btn-danger btn-sm" data-del="' + esc(id) + '">حذف</button>';
-      return '<tr><td><b>' + esc(t.name) + '</b>' + (t._remote ? ' <span class="mini" style="background:#e3f3fc;color:var(--primary)">رابط عام</span>' : '') + '<div class="muted">' + esc(t.emp || '') + (t.phone ? '<br><span dir="ltr">+' + esc(t.phone) + '</span>' : '') + '</div></td><td>' + cells + '</td><td>' + acts + '</td></tr>';
+      return '<tr><td><b>' + esc(t.name) + '</b>' + (t._remote ? ' <span class="mini" style="background:#e3f3fc;color:var(--primary)">رابط عام</span>' : '') + '<div class="muted">' + esc(t.emp || '') + (t.phone ? '<br><span dir="ltr">+' + esc(t.phone) + '</span>' : '') + '</div>' + presenceLine(t) + '</td><td>' + cells + '</td><td>' + acts + '</td></tr>';
     }).join('');
     app.innerHTML =
       '<div class="card"><div class="dash-head"><div><h1>لوحة المشرف الفني</h1><p class="muted">' + (SUP_MODE ? 'نتائج جميع الفنيين من رابط الاختبار العام،' : cloud ? 'سجلات جميع الفنيين في السجل المشترك،' : 'سجلات الفنيين المحفوظة على هذا الجهاز،') + ' تقييم الأسئلة المفتوحة، والسماح بإعادة الاختبار بعد إعادة التدريب.</p></div>' +

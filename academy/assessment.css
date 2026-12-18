@@ -241,3 +241,5 @@ a.btn { text-decoration: none; }
 @keyframes pulse { 50% { opacity: .55; } }
 .flash { position: fixed; top: calc(12px + env(safe-area-inset-top, 0px)); left: 50%; transform: translateX(-50%); z-index: 60; background: var(--dark); color: #fff; padding: 10px 18px; border-radius: 12px; box-shadow: var(--shadow); font-weight: 700; max-width: calc(100% - 32px); text-align: center; }
 @media (max-width: 600px) { .exam-meta { align-items: flex-start; } }
+.presence { margin-top: 6px; border-radius: 8px; padding: 4px 8px; font-size: .8rem; font-weight: 700; line-height: 1.5; }
+.presence span { font-weight: 400; opacity: .85; }
